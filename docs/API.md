@@ -353,6 +353,7 @@ X-Channel-Retry: deep
 ```http
 GET /v1/models
 GET /v1/models?kind=image|video|chat
+GET /v1/models?site=cn|intl        # 可选：只看某个站点
 ```
 
 ```json
@@ -360,11 +361,13 @@ GET /v1/models?kind=image|video|chat
   "object": "list",
   "data": [
     {
-      "id": "hunyuan-image-alpha-edit",
+      "id": "cn/hunyuan-image-alpha-edit",
       "object": "model",
       "created": 1794046970,
       "owned_by": "workbuddy",
       "kind": "image",
+      "site": "cn",
+      "base_model": "hunyuan-image-alpha-edit",
       "architecture": {
         "modality": "text+image->image",
         "input_modalities": ["text", "image"],
@@ -373,20 +376,24 @@ GET /v1/models?kind=image|video|chat
       "modalities": { "input": ["text", "image"], "output": ["image"] }
     },
     {
-      "id": "kling-v3-t2v",
-      "object": "model",
-      "created": 1794046970,
-      "owned_by": "workbuddy",
-      "kind": "video",
-      "architecture": { "modality": "text->video", "input_modalities": ["text"], "output_modalities": ["video"] },
-      "modalities": { "input": ["text"], "output": ["video"] }
-    },
-    {
-      "id": "fast-model",
+      "id": "intl/gpt-6.3-astra",
       "object": "model",
       "created": 1794046970,
       "owned_by": "workbuddy",
       "kind": "chat",
+      "site": "intl",
+      "base_model": "gpt-6.3-astra",
+      "architecture": { "modality": "text->text", "input_modalities": ["text"], "output_modalities": ["text"] },
+      "modalities": { "input": ["text"], "output": ["text"] }
+    },
+    {
+      "id": "cn/fast-model",
+      "object": "model",
+      "created": 1794046970,
+      "owned_by": "workbuddy",
+      "kind": "chat",
+      "site": "cn",
+      "base_model": "fast-model",
       "architecture": { "modality": "text->text", "input_modalities": ["text"], "output_modalities": ["text"] },
       "modalities": { "input": ["text"], "output": ["text"] }
     }
@@ -399,6 +406,8 @@ GET /v1/models?kind=image|video|chat
 | 字段 | 归属 | 用途 |
 |---|---|---|
 | `kind` | 网关自有扩展 | `image` / `video` / `chat`，`?kind=` 过滤与既有接入方都按它判断 |
+| `site` | 网关自有扩展 | 模型所属账号体系：`cn` = 国内版（workbuddy.cn） / `intl` = 国际版（workbuddy.ai） |
+| `base_model` | 网关自有扩展 | 剥离站点前缀后真正发给上游的模型 id（下游请求用完整 `id` 即可） |
 | `architecture.modality` / `input_modalities` / `output_modalities` | OpenRouter 约定 | 聚合类客户端的能力探测 |
 | `modalities.input` / `output` | models.dev / AI SDK 约定 | 同上，与 `architecture` 取值一致 |
 
@@ -406,7 +415,7 @@ OpenAI 的 Model 对象只有 `id`/`object`/`created`/`owned_by`，**规范本�
 
 输入模态的判定只复用目录里已有的标签，不额外探测：图像模型带 `image-to-image` / `image-edit` 标签（即 `canEdit`）才声明 `image` 输入，视频模型带 `image-to-video` 才声明，文本模型**一律**只报 `text`。最后这条是有意为之——上游 `product.json` 给全部 45 个文本模型都写了 `supportsImages: true`，那是协议级标记而非真实能力，照它输出会把 DeepSeek-V3.1 这类纯文本模型标成视觉模型，下游带图请求会直接失败。总体原则是宁可少报能力，也不让客户端误判输入类型。`created` 取目录拉取时刻（本机目录回落到进程启动时刻），仅供排序 / 缓存键使用，不是模型上架时间。
 
-`kind` 缺省为 `all`。列表由三个来源按 id 取**并集**：上游 `GET /v3/config` 目录、本机 `product.json`、以及 `lib/catalog.mjs` 里的 `KNOWN_UNLISTED_MODELS` 手工登记表。三者不是包含关系——上游只列"该账号当前可售"，本机配置随安装包走，都可能缺对方有的条目。
+`kind` 缺省为 `all`。**列表合并所有已登录站点的模型**（有 cn 账号也列 `cn/...`，有 intl 账号也列 `intl/...`），下游一次配置即可同时看到并使用两套账号体系的模型，不必在网关里切换当前账号来刷新列表。每个站点内仍按 id 取**并集**：上游 `GET /v3/config` 目录、默认站点本机 `product.json`、`KNOWN_UNLISTED_MODELS` 手工登记表；非默认站点不再把国内本地配置混进来（国际版只列上游 workbuddy.ai 实际下发的模型）。
 
 `KNOWN_UNLISTED_MODELS` 收录的是**服务端已开通但两处目录都不列**的 id，目前只有 `hy-image-3.5`（`hy-image-3.5-preview` 不存在，请求返回 HTTP 400 / `code:14401`）。这类条目在 `/api/models` 的 `source` 里显示为 `手工登记（上游未列出）`。
 
@@ -437,7 +446,7 @@ GET /api/models
 }
 ```
 
-`catalog` 是 `images` 的旧字段名，为兼容保留。
+`catalog` 是 `images` 的旧字段名，为兼容保留。控制台视图仍只展示**当前账号所在站点**的明细（`catalogSource.site`）；对外 `/v1/models` 才是合并列表（带 `cn/`、`intl/` 前缀）。
 
 ### 5.3 刷新模型目录
 
@@ -453,12 +462,24 @@ POST /api/catalog/refresh
 
 `ok:false` 表示这次没拿到上游目录（沿用了旧缓存），原因看 `errors`。
 
-**目录跟随当前账号站点**：`/v1/models` 列出的模型来自「当前激活账号所属站点」的 `GET /v3/config`，缓存按站点隔离（`product-catalog.json` = 国内版，`product-catalog-intl.json` = 国际版）。因此：
+**多站点目录与刷新**：每个已登录站点各自维护 `GET /v3/config` 目录，缓存按站点隔离（`product-catalog.json` = 国内版，`product-catalog-intl.json` = 国际版）；本接口会刷新所有有账号的站点，`/api/models` 的 `catalogSource.site` 标明当前展示的是哪个站点。
 
-- 切到国际版账号后，列表变为 workbuddy.ai 的可售模型（含 Claude / GPT / Gemini 等），并通过控制台「切换」账号自动触发刷新；也可手动调本接口。
-- `catalogSource.site` 标明当前目录属于哪个站点（`cn` / `intl`），便于排查"为什么看不到某模型"。
-- 两个站点的账号不混用：拉国际目录时只轮换国际版账号，不会用国内账号误拉国内目录。
-- 下游选择模型只传 `model`（id 或档位别名），网关按该账号的站点域名转发；列表只是"有哪些可选"的提示，与调用路由解耦。
+### 5.4 模型命名、站点前缀与账号池
+
+**站点前缀**：`/v1/models` 返回的 id 形如 `<site>/<model>`，例如 `cn/fast-model`、`intl/gpt-6.3-astra`。请求时直接使用该 id：
+
+- 网关剥离前缀后发给上游，并只从该站点的账号中选账号；该站点没有登录账号时返回 400 `NO_SITE_ACCOUNT`。
+- `X-Account` 仍可指定具体账号；若它属于的站点与模型前缀冲突，返回 400。
+- **不带前缀的旧模型 id 继续兼容**：优先当前账号站点，当前站点目录没有该模型时自动落到有该模型的站点；`X-Account` 优先级最高。
+- 白名单 `ALLOWED_MODELS` 两种写法都认（带前缀的完整 id 或裸模型 id）。
+
+**账号池（自动轮询与故障切换）**：同一站点有多个账号时，请求不再要求人工切换/传 `X-Account`：
+
+- 默认 `ACCOUNT_POOL=1`：在同站点账号间轮询，优先跳过 `expired`、冷却中或余额缓存显示已用尽的账号；某账号因鉴权失效、额度不足、限流或未开通该模型失败时，自动换同站点下一账号重试（默认冷却 `POOL_COOLDOWN_SEC=60` 秒）。
+- `X-Account` 显式指定时只使用该账号，不轮询、不切换（人工覆盖永远优先）。
+- `ACCOUNT_POOL=0` 关闭：退回旧行为，只使用 `X-Account` 或当前账号。
+- 视频任务会记住提交时的账号（`taskId → account`），后续不带 `X-Account` 轮询仍回到同一账号。
+- `/api/status` 的 `pool` 字段给出轮询游标、冷却账号等运行状态；日志会打印 `账号池[站点] 选用「账号」...` 与切换记录。
 
 ---
 
@@ -1026,7 +1047,8 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 
 | `code` | 出现位置 | 含义 | 处理 |
 |---|---|---|---|
-| `NO_ACCOUNT` | 图像/视频 | 尚未导入任何账号 | 控制台导入登录态 |
+| `NO_ACCOUNT` | 图像/视频/文本 | 尚未导入任何账号 | 控制台导入登录态 |
+| `NO_SITE_ACCOUNT` | 全局 | 模型带 `cn/` 或 `intl/` 前缀，但网关没有该站点的可用账号 | 登录对应站点账号，或改用已登录站点的模型 |
 | `AUTH_EXPIRED` | 全局 | 登录态失效（带 `relogin:true`） | 重新登录 |
 | `CHANNEL_BLOCKED` | 文本 | 上游 11128 拦截 | 见 4.2 |
 | `TIMEOUT` | 视频/上传 | 上游超时 | 视频用 `task_id` 继续查 |
@@ -1060,7 +1082,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | GET | `/v1/videos/{task_id}` | 查进度 / 取地址 |
 | POST | `/v1/videos/tasks` | 同上，POST 写法 |
 | POST | `/v1/chat/completions` | 对话；`stream:true` 原样转发 SSE |
-| GET | `/v1/models` | 模型列表（`?kind=image\|video\|chat`） |
+| GET | `/v1/models` | 合并站点模型列表（`?kind=image\|video\|chat`、`?site=cn\|intl`），id 带 `<site>/` 前缀 |
 | POST | `/mcp` | JSON-RPC 2.0（MCP streamable HTTP） |
 
 ### 文件上传（`/api/uploads`）

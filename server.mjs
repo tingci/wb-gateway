@@ -22,7 +22,7 @@ import { delimiter, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { PROJECT_ROOT, fromRoot, loadDotenv, resolveUserPath } from './lib/paths.mjs';
-import { buildSites, siteViews, resolveSite, DEFAULT_SITE_ID } from './lib/sites.mjs';
+import { buildSites, siteViews, resolveSite, parseModelRef, DEFAULT_SITE_ID } from './lib/sites.mjs';
 
 import { AccountStore } from './lib/store.mjs';
 import { ProductCatalog, clientInstallRoots } from './lib/catalog.mjs';
@@ -31,6 +31,7 @@ import { LoginManager } from './lib/login.mjs';
 import { CheckinService } from './lib/checkin.mjs';
 import { AutoCheckinService, normalizeTime } from './lib/auto-checkin.mjs';
 import { CreditsService } from './lib/credits.mjs';
+import { AccountPool, siteIdOfAccount, isPoolRetryable } from './lib/pool.mjs';
 import { createBillingClient } from './lib/billing.mjs';
 import { createUploadStore, createUguuClient, hashBuffer, parseHashQuery } from './lib/uploads.mjs';
 import { createLogger, resolveLogLevel, LOG_LEVELS } from './lib/logger.mjs';
@@ -118,6 +119,9 @@ const CONFIG = {
   creditsExpiryDays: Number(env.CREDITS_EXPIRY_DAYS ?? 3),
   creditsExpiryTtlSec: Number(env.CREDITS_EXPIRY_TTL_SEC ?? 300),
   creditsExpiryCheckMin: Number(env.CREDITS_EXPIRY_CHECK_MIN ?? 120),
+  // 账号池：同站点多账号自动轮询与失败切换（ACCOUNT_POOL=0 关闭，退回只按当前账号 / X-Account）
+  accountPool: env.ACCOUNT_POOL !== '0' && env.ACCOUNT_POOL !== 'false',
+  poolCooldownSec: Math.max(5, Number(env.POOL_COOLDOWN_SEC || 60) || 60),
   // 自动签到：运行时设置存 data/auto-checkin.json（控制台可改），
   // 下面四项只在该文件尚未生成时作为默认值，之后以文件为准
   autoCheckinEnabled: /^(1|true|yes|on)$/i.test(String(env.AUTO_CHECKIN_ENABLED || '')),
@@ -214,6 +218,14 @@ const credits = new CreditsService({
   ttlMs: CONFIG.creditsTtlSec * 1000,
   expiryTtlMs: CONFIG.creditsExpiryTtlSec * 1000,
 });
+/** 账号池：同站点多账号自动轮询 + 失败切换 */
+const pool = new AccountPool({
+  store,
+  credits,
+  logger,
+  enabled: CONFIG.accountPool,
+  cooldownMs: CONFIG.poolCooldownSec * 1000,
+});
 
 /**
  * 自动签到：按用户设定的每日时间为所有账号领取签到积分。
@@ -288,6 +300,21 @@ const stats = {
  */
 const videoCreditCounted = new Map();
 const VIDEO_CREDIT_MEMO_MAX = 1000;
+
+/**
+ * 视频任务归属：taskId -> { accountId, model }。
+ * 提交时可能来自账号池/带站点前缀的模型；客户端轮询任务时不带 model，
+ * 必须回到提交任务的同一账号去查，否则会查到别的账号上（报任务不存在）。
+ */
+const videoTaskOwners = new Map();
+const VIDEO_OWNER_MAX = 2000;
+function rememberVideoTask(taskId, accountId, model) {
+  if (!taskId) return;
+  videoTaskOwners.set(taskId, { accountId, model });
+  if (videoTaskOwners.size > VIDEO_OWNER_MAX) {
+    videoTaskOwners.delete(videoTaskOwners.keys().next().value);
+  }
+}
 
 /* ------------------------------- 工具函数 ------------------------------- */
 
@@ -375,6 +402,7 @@ function publicStatus() {
     accounts: { total: accounts.length, expired: expired.length, current },
     expiredAccounts: expired.map((a) => ({ id: a.id, label: a.label, lastError: a.lastError })),
     autoCheckin: autoCheckin.status(),
+    pool: pool.status(), // 账号池：轮询游标与冷却中的账号
     stats,
     config: {
       modelBranch: CONFIG.modelBranch,
@@ -389,6 +417,8 @@ function publicStatus() {
       channelCompat: CONFIG.channelCompat,
       channelDeepRetry: CONFIG.channelDeepRetry,
       creditsExpiryDays: CONFIG.creditsExpiryDays,
+      accountPool: CONFIG.accountPool,
+      poolCooldownSec: CONFIG.poolCooldownSec,
       logLevel: CONFIG.logLevel,
     },
   };
@@ -561,7 +591,21 @@ CONFIG.chatAliases = ['fast-model', 'balanced-model', 'deep-model'];
  * 判据用 `credits` 字段：有单价 = 计费模型 = 可直调；没有的（codewise-*、wb-lite、
  * hunyuan-3b、deepseek-r1-0528-lkeap 等）是客户端内部辅助模型，归到 internal 组，默认折叠。
  */
-function readModelCatalog() {
+function isDefaultForSite(cfgModel, site, modelId) {
+  const ref = parseModelRef(cfgModel, SITES);
+  // 配置默认值显式带站点前缀时只标对应站点；不带前缀时保持旧行为（同 id 均视为默认）
+  return ref.prefixed ? (ref.site === site && ref.model === modelId) : ref.model === modelId;
+}
+
+/**
+ * 分类某个站点的模型目录。
+ * @param {string|null} [siteId] 不传=当前账号站点；传了按指定站点取（供合并列表逐站点调用）
+ * @param {object} [opts]
+ * @param {boolean} [opts.alias] true 时 id 加 `<site>/` 前缀并附 baseModel/site（给对外 /v1/models 合并列表）
+ */
+function readModelCatalog(siteId = null, { alias = false } = {}) {
+  const currentSite = PRODUCT_CATALOG.getSiteId();
+  const site = siteId ? String(siteId).trim().toLowerCase() : currentSite;
   const images = new Map();
   const videos = new Map();
   const texts = new Map();
@@ -572,8 +616,8 @@ function readModelCatalog() {
    * 不去重就会出现"同一个 id 既是文本模型又是内部模型"。
    */
   const seen = new Set();
-  // 每次调用都取当前目录：上游刷新后无需重启即可生效
-  const catalog = PRODUCT_CATALOG.get();
+  // 每次调用都取目录：上游刷新后无需重启即可生效
+  const catalog = siteId ? PRODUCT_CATALOG.get(site) : PRODUCT_CATALOG.get();
 
   for (const { m, source } of catalog.models) {
     const tags = (Array.isArray(m.tags) ? m.tags : []).map(String);
@@ -586,7 +630,7 @@ function readModelCatalog() {
         name: m.name || m.id,
         tags,
         canEdit: tags.some((t) => t.includes('image-to-image') || t.includes('edit')),
-        isDefault: m.id === CONFIG.defaultModel,
+        isDefault: isDefaultForSite(CONFIG.defaultModel, site, m.id),
         credits: normalizeCredits(m.credits),
         source,
       });
@@ -602,7 +646,7 @@ function readModelCatalog() {
         name: m.name || m.id,
         tags,
         source,
-        isDefault: m.id === CONFIG.defaultVideoModel,
+        isDefault: isDefaultForSite(CONFIG.defaultVideoModel, site, m.id),
         modes: tags.filter((t) => VIDEO_TAGS.has(t)),
         capabilities: {
           resolutions: g.resolutions || null,
@@ -632,7 +676,7 @@ function readModelCatalog() {
       source,
       alias: CONFIG.chatAliases.includes(m.id),
       craft: tags.includes(CRAFT_TAG),
-      isDefault: m.id === CONFIG.defaultChatModel,
+      isDefault: isDefaultForSite(CONFIG.defaultChatModel, site, m.id),
       vendor: m.vendor || '',
       credits,
       channel: channelOf(m.id),
@@ -654,13 +698,17 @@ function readModelCatalog() {
     return String(a.id).localeCompare(String(b.id));
   });
 
+  const withId = (entry) => (alias
+    ? { ...entry, id: `${site}/${entry.id}`, baseModel: entry.id, site }
+    : entry);
+
   return {
-    images: [...images.values()],
-    videos: [...videos.values()],
-    texts: textList,
-    internal: [...internal.values()],
+    images: [...images.values()].map(withId),
+    videos: [...videos.values()].map(withId),
+    texts: textList.map(withId),
+    internal: [...internal.values()].map(withId),
     errors: catalog.errors || [],
-    catalog: PRODUCT_CATALOG.meta(),
+    catalog: PRODUCT_CATALOG.meta(site),
   };
 }
 
@@ -700,8 +748,8 @@ function modelModalities(kind, item = {}) {
 }
 
 /** 视频模型能力，用于填默认值 / 校验时长；模型未知时给空对象，让适配器用兜底值 */
-function videoCapabilities(modelId) {
-  const hit = readModelCatalog().videos.find((v) => v.id === modelId);
+function videoCapabilities(modelId, siteId = null) {
+  const hit = readModelCatalog(siteId).videos.find((v) => v.id === modelId);
   return hit?.capabilities || {};
 }
 
@@ -950,15 +998,140 @@ function resolveAccount(req) {
   throw httpError(404, `账号 ${ref} 不存在`);
 }
 
+/* ------------------------- 模型站点路由 + 账号池 ------------------------- */
+
+function siteOfAccount(acc) {
+  return siteIdOfAccount(acc);
+}
+
+/** 某站点目录里是否有该模型（无前缀模型用于自动选站） */
+function siteHasModel(siteId, modelId) {
+  try {
+    const state = PRODUCT_CATALOG.get(siteId);
+    return (state?.models || []).some((x) => x?.m?.id === modelId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 无站点前缀的模型归哪个站点：
+ *   1. 当前账号站点目录里有 → 保持旧行为留在当前站点；
+ *   2. 否则看其它有账号的站点谁有（下游写死 gpt-6.3-astra 这类旧 id 也能自动落到国际版）；
+ *   3. 哪都没有（新模型/自定义）→ 回落当前账号站点。
+ */
+function resolveSiteForModel(modelId) {
+  const active = PRODUCT_CATALOG.activeSiteIds();
+  const current = siteOfAccount(store.current());
+  if (active.includes(current) && siteHasModel(current, modelId)) return current;
+  for (const id of active) {
+    if (id !== current && siteHasModel(id, modelId)) return id;
+  }
+  if (active.includes(current)) return current;
+  return active[0] || DEFAULT_SITE_ID;
+}
+
+/**
+ * 解析一次请求的模型 + 账号池候选。
+ *   - `<site>/<model>` → 固定站点并剥离前缀，只有该站点账号能接
+ *   - 无前缀 → 自动选站（见 resolveSiteForModel），兼容旧下游写死的不带前缀模型 id
+ *   - X-Account → 固定账号、不参与池化；与模型前缀站点冲突时直接 400
+ */
+function resolveModelRequest(req, rawModel) {
+  const parsed = parseModelRef(rawModel, SITES);
+  const headerRef = req?.headers?.['x-account'];
+  let explicit = null;
+  if (headerRef) explicit = resolveAccount(req); // 找不到账号会抛 404
+
+  let total = 0;
+  try { total = store.all().length; } catch { total = 0; }
+  if (!total) throw httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
+
+  let siteId;
+  if (parsed.prefixed) {
+    siteId = parsed.site;
+    if (explicit && siteOfAccount(explicit) !== siteId) {
+      throw httpError(400, `模型 ${parsed.raw} 属于站点 ${siteId}，但 X-Account 指定的账号「${explicit.label}」属于站点 ${siteOfAccount(explicit)}；请去掉冲突的 X-Account 或改用对应站点账号`);
+    }
+  } else if (explicit) {
+    siteId = siteOfAccount(explicit);
+  } else {
+    siteId = resolveSiteForModel(parsed.model);
+  }
+
+  const plan = pool.plan({ siteId, explicitAccount: explicit });
+  if (!plan.accounts.length) {
+    const label = SITES[siteId]?.label || siteId;
+    throw httpError(400, `模型 ${parsed.raw} 需要${label}（${siteId}）账号，但当前没有该站点的可用账号，请先在控制台登录${label}账号`, { code: 'NO_SITE_ACCOUNT' });
+  }
+
+  return {
+    rawModel: parsed.raw,
+    model: parsed.model,
+    parsed,
+    siteId,
+    explicit: !!explicit,
+    accounts: plan.accounts,
+    pooled: plan.pooled,
+  };
+}
+
+function logPoolPick(route, account) {
+  if (!route?.pooled || route.explicit) return;
+  logger.info(`账号池[${route.siteId}] 选用「${account.label}」处理 ${route.rawModel}（候选 ${route.accounts.length} 个）`);
+}
+
+/** 失败后是否值得换池内下一个账号再试 */
+function canFailover(route, err, index) {
+  if (!route || route.explicit) return false;
+  if (index >= route.accounts.length - 1) return false;
+  return isPoolRetryable(err);
+}
+
+/**
+ * 在账号池候选上执行一次业务调用：
+ *   成功 → 记录成功并返回 { account, result }
+ *   可切换的失败 → 记录冷却/作废余额缓存，换下一个账号；否则立即抛错
+ */
+async function runWithPool(route, fn) {
+  let lastErr = null;
+  for (let i = 0; i < route.accounts.length; i++) {
+    const account = route.accounts[i];
+    try {
+      if (i === 0) logPoolPick(route, account);
+      const result = await fn(account);
+      pool.success(account.id);
+      return { account, result };
+    } catch (e) {
+      lastErr = e;
+      if (!canFailover(route, e, i)) throw e;
+      pool.fail(account.id, e);
+      logger.warn(`账号池[${route.siteId}]「${account.label}」调用失败，切换下一账号重试：${e.message}`);
+    }
+  }
+  throw lastErr || httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
+}
+
+/** 把默认模型配置（可能带站点前缀）转成合并列表里的别名条目 */
+function defaultAlias(cfgModel, fallbackSite) {
+  const ref = parseModelRef(cfgModel, SITES);
+  const site = ref.prefixed ? ref.site : (fallbackSite || PRODUCT_CATALOG.getSiteId());
+  return { id: `${site}/${ref.model}`, site, baseModel: ref.model };
+}
+
 async function runGeneration(req, body, isEdit) {
   const started = Date.now();
   stats.requests++;
   stats.lastRequestAt = started;
 
-  if (CONFIG.allowedModels.length && body.model && !CONFIG.allowedModels.includes(body.model)) {
-    throw httpError(400, `模型 ${body.model} 不在白名单内，可用：${CONFIG.allowedModels.join(', ')}`);
+  const rawModel = body.model || CONFIG.defaultModel;
+  const parsed = parseModelRef(rawModel, SITES);
+  if (CONFIG.allowedModels.length && body.model) {
+    // 白名单两种写法都认：原样（含 cn/ 前缀）或剥离前缀后的真实模型 id
+    const allowed = CONFIG.allowedModels.includes(rawModel) || CONFIG.allowedModels.includes(parsed.model);
+    if (!allowed) throw httpError(400, `模型 ${rawModel} 不在白名单内，可用：${CONFIG.allowedModels.join(', ')}（允许写 <站点>/<模型> 前缀）`);
   }
-  const model = body.model || CONFIG.defaultModel;
+  const model = parsed.model;
   const { size, warnings } = resolveImageSize(body);
 
   try {
@@ -968,11 +1141,11 @@ async function runGeneration(req, body, isEdit) {
     } else if (CONFIG.provider === 'openai') {
       result = await openaiCompat.generate({ ...body, model, size });
     } else {
-      const account = resolveAccount(req);
-      if (!account) throw httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
-      result = await auth.withAccount(account.id, (sec) =>
-        isEdit ? workbuddy.edit({ ...body, model, size }, sec, model) : workbuddy.generate({ ...body, model, size }, sec, model),
-      );
+      const route = resolveModelRequest(req, rawModel);
+      ({ result } = await runWithPool(route, (account) =>
+        auth.withAccount(account.id, (sec) =>
+          isEdit ? workbuddy.edit({ ...body, model, size }, sec, model) : workbuddy.generate({ ...body, model, size }, sec, model)),
+      ));
     }
 
     stats.ok++;
@@ -1292,20 +1465,25 @@ async function submitVideo(req, body) {
   stats.video.requests++;
   stats.lastRequestAt = started;
 
-  const model = body.model || CONFIG.defaultVideoModel;
+  const rawModel = body.model || CONFIG.defaultVideoModel;
+  const parsed = parseModelRef(rawModel, SITES);
+  const model = parsed.model;
   try {
-    const account = resolveAccount(req);
-    if (!account) throw httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
+    const route = resolveModelRequest(req, rawModel);
+    const caps = videoCapabilities(model, route.siteId);
+    const { account, result: r } = await runWithPool(route, (acc) =>
+      auth.withAccount(acc.id, (sec) => video.submit({ ...body, model }, sec, model, caps)),
+    );
 
-    const caps = videoCapabilities(model);
-    const r = await auth.withAccount(account.id, (sec) => video.submit(body, sec, model, caps));
+    // 记住任务归属，供后续不带账号的轮询回到同一账号
+    rememberVideoTask(r.taskId, account.id, rawModel);
 
     // 受理口径：提交被上游接受即算一次成功请求，任务后续成败看 stats.video / 日志
     stats.ok++;
     stats.video.ok++;
     stats.video.tasks++;
     logger.info(`视频任务已提交 model=${model} mode=${r.mode} task=${r.taskId} 耗时=${Date.now() - started}ms`);
-    return { account, model, ...r };
+    return { account, model: rawModel, realModel: model, ...r };
   } catch (e) {
     stats.failed++;
     stats.video.failed++;
@@ -1360,7 +1538,14 @@ async function pollVideo(account, taskId, { timeoutMs = CONFIG.videoTimeoutMs, p
 }
 
 async function queryVideo(req, taskId) {
-  const account = resolveAccount(req);
+  const headerRef = req?.headers?.['x-account'];
+  const owner = videoTaskOwners.get(taskId);
+  let account = null;
+  if (!headerRef && owner?.accountId) {
+    // 提交时由账号池自动选的账号：轮询继续用同一账号（显式 X-Account 时以用户指定为准）
+    account = store.get(owner.accountId) || null;
+  }
+  if (!account) account = resolveAccount(req);
   if (!account) throw httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
   const t = await auth.withAccount(account.id, (sec) => video.task(taskId, sec));
   // 客户端常常自己轮询（提交时 wait=0），计费只能在这里补记，重复查询由 taskId 去重
@@ -1368,7 +1553,7 @@ async function queryVideo(req, taskId) {
   if (added) logger.info(`视频完成（查询）task=${taskId} credit=${added} 本进程累计=${Math.round(stats.credits * 100) / 100}`);
   return videoPayload({
     taskId,
-    model: t.raw?.model,
+    model: owner?.model || t.raw?.model,
     status: t.status,
     videos: t.videos,
     credit: t.credit,
@@ -1448,37 +1633,58 @@ async function openChat(req, body, { signal } = {}) {
   stats.chat.requests++;
   stats.lastRequestAt = Date.now();
 
+  const rawModel = body.model || CONFIG.defaultChatModel;
+  let route;
   let ctx;
   try {
-    ctx = normalizeChatRequest(body);
+    route = resolveModelRequest(req, rawModel);
+    const sourceBody = route.parsed.prefixed ? { ...body, model: route.model } : body;
+    ctx = normalizeChatRequest(sourceBody);
+    route.sourceBody = sourceBody;
   } catch (e) {
     stats.chat.failed++;
     throw e;
   }
-  const { model } = ctx;
+  const model = route.model;
   let lastPayload = ctx.payload;
 
+  const openOnce = async (account, headerDeep = false) => {
+    const c = headerDeep ? normalizeChatRequest(route.sourceBody, { deep: true }) : ctx;
+    if (headerDeep) lastPayload = c.payload;
+    return auth.withAccount(account.id, (sec) => chat.open(c.payload, sec, { signal }));
+  };
+
   try {
-    const account = resolveAccount(req);
-    if (!account) throw httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
+    let lastErr = null;
+    for (let i = 0; i < route.accounts.length; i++) {
+      const account = route.accounts[i];
+      try {
+        if (i === 0) logPoolPick(route, account);
+        try {
+          const upstream = await openOnce(account, false);
+          pool.success(account.id);
+          return { upstream, model, account, channelRetried: false };
+        } catch (e) {
+          // 11128 是字面指纹驳回：内容改了就可能过，所以允许换一套归一化再试一次。
+          // 其余错误（鉴权、额度、网络）重试无意义，交给外层决定是否换账号。
+          if (e.code !== 'CHANNEL_BLOCKED' || !CONFIG.channelCompat || !CONFIG.channelDeepRetry) throw e;
 
-    try {
-      const upstream = await auth.withAccount(account.id, (sec) => chat.open(ctx.payload, sec, { signal }));
-      return { upstream, model, account, channelRetried: false };
-    } catch (e) {
-      // 11128 是字面指纹驳回：内容改了就可能过，所以允许换一套归一化再试一次。
-      // 其余错误（鉴权、额度、网络）重试无意义，直接抛。
-      if (e.code !== 'CHANNEL_BLOCKED' || !CONFIG.channelCompat || !CONFIG.channelDeepRetry) throw e;
-
-      logger.warn('上游 11128（渠道指纹）：改用深度归一化（句界重排）重试一次');
-      stats.chat.channelRetried++;
-      const deep = normalizeChatRequest(body, { deep: true });
-      lastPayload = deep.payload;
-      const upstream = await auth.withAccount(account.id, (sec) => chat.open(deep.payload, sec, { signal }));
-      stats.chat.channelRetryOk++;
-      logger.warn('深度归一化重试成功；建议把命中的特征串补进 CHANNEL_REWRITES 以免每轮多一次请求');
-      return { upstream, model, account, channelRetried: true };
+          logger.warn('上游 11128（渠道指纹）：改用深度归一化（句界重排）重试一次');
+          stats.chat.channelRetried++;
+          const upstream = await openOnce(account, true);
+          stats.chat.channelRetryOk++;
+          logger.warn('深度归一化重试成功；建议把命中的特征串补进 CHANNEL_REWRITES 以免每轮多一次请求');
+          pool.success(account.id);
+          return { upstream, model, account, channelRetried: true };
+        }
+      } catch (e) {
+        lastErr = e;
+        if (!canFailover(route, e, i)) throw e;
+        pool.fail(account.id, e);
+        logger.warn(`账号池[${route.siteId}]「${account.label}」文本调用失败，切换下一账号重试：${e.message}`);
+      }
     }
+    throw lastErr || httpError(401, '尚未添加任何账号，请先在控制台导入登录态', { code: 'NO_ACCOUNT' });
   } catch (e) {
     stats.chat.failed++;
     if (e instanceof AuthExpiredError) stats.authExpired++;
@@ -2530,10 +2736,14 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && path === '/v1/models') {
       requireAuth(req);
       const kind = url.searchParams.get('kind') || 'all';
-      const { images, videos, texts, catalog } = readModelCatalog();
-      // 没有逐模型的创建时间：用目录拉取时刻，本地目录（fetchedAt=0）退回进程启动时刻。
-      // 只需是个稳定的 Unix 秒，供排序 / 缓存键使用。
-      const created = Math.floor((catalog?.fetchedAt || stats.startedAt) / 1000);
+      const siteFilter = (url.searchParams.get('site') || '').trim().toLowerCase();
+      const siteIds = PRODUCT_CATALOG.activeSiteIds().filter((id) => !siteFilter || id === siteFilter);
+      const parts = siteIds.map((id) => ({ id, ...readModelCatalog(id, { alias: true }) }));
+      const images = parts.flatMap((p) => p.images);
+      const videos = parts.flatMap((p) => p.videos);
+      const texts = parts.flatMap((p) => p.texts);
+      // 每个站点的目录拉取时刻（本地目录 fetchedAt=0 回退进程启动时刻）作为 created
+      const createdBySite = new Map(parts.map((p) => [p.id, Math.floor((p.catalog?.fetchedAt || stats.startedAt) / 1000)]));
 
       const list = [];
       const push = (items, k) => items.forEach((item) => {
@@ -2541,21 +2751,26 @@ const server = http.createServer(async (req, res) => {
         list.push({
           id: item.id,
           object: 'model',
-          created,
+          created: createdBySite.get(item.site) ?? Math.floor(stats.startedAt / 1000),
           owned_by: PROVIDER_NAME,
           kind: k, // 网关自有扩展：控制台、MCP 与既有接入方都在读，保留
+          site: item.site, // 网关扩展：该模型属于哪个账号站点（cn / intl）
+          base_model: item.baseModel || item.id, // 网关扩展：剥离站点前缀后的上游真实模型 id
           architecture: { modality, input_modalities: input, output_modalities: output },
           modalities: { input, output },
         });
       });
 
       // 默认模型置顶；目录里有同名条目时复用它的元数据，避免置顶把 tags 丢掉
+      const defImage = defaultAlias(CONFIG.defaultModel);
       const imageById = new Map(images.map((m) => [m.id, m]));
-      const defaultImage = imageById.get(CONFIG.defaultModel) || { id: CONFIG.defaultModel };
+      const defaultImage = imageById.get(defImage.id) || { ...defImage, isDefault: true };
       const imageList = [defaultImage, ...images.filter((m) => m.id !== defaultImage.id)];
+      // 视频没有任何目录条目时也把默认模型列出来（带站点前缀）
+      const videoList = videos.length ? videos : [defaultAlias(CONFIG.defaultVideoModel)];
 
       if (kind === 'all' || kind === 'image') push(imageList, 'image');
-      if (kind === 'all' || kind === 'video') push(videos.length ? videos : [{ id: CONFIG.defaultVideoModel }], 'video');
+      if (kind === 'all' || kind === 'video') push(videoList, 'video');
       if (kind === 'all' || kind === 'chat') push(texts, 'chat');
 
       const seen = new Set();

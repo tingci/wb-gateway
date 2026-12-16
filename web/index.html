@@ -1099,6 +1099,10 @@ async function openModels() {
       <span>当前目录：<b>${esc(siteName(site))}</b> · 来源 ${esc(cs.account || '本机配置')} · 更新于 ${esc(fetched)}
         <span class="muted" style="font-size:11.5px">（切换账号后自动更新为对应版本）</span></span>
       <button id="btnModelRefresh" style="white-space:nowrap">刷新目录</button>
+    </div>
+    <div class="muted" style="font-size:11.5px;margin:-4px 0 12px;line-height:1.7">
+      此处按当前账号站点展示明细（可直接复制旧 id）；对外 <span class="mono">/v1/models</span> 已合并国内 / 国际站点，id 带
+      <span class="mono">cn/</span>、<span class="mono">intl/</span> 前缀（如 <span class="mono">intl/gpt-6.3-astra</span>），下游一次配置即可选两边模型。
     </div>`;
 
     const imgRows = (d.images || d.catalog || []).map((m) => `<tr class="model-row" data-id="${esc(m.id)}">

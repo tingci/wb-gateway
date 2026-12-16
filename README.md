@@ -1,6 +1,6 @@
 # wb-gateway v2
 
-把 WorkBuddy 的**图像 / 视频 / 文本**三条能力做成一个**常驻网关**：一个进程同时提供 OpenAI 兼容 API、MCP 接口和网页控制台，支持多账号切换、登录态加密保存、过期自动续期与重新登录引导。另带一个**临时文件上传**（uguu.se）：在控制台拖入文件，换回 3 小时内有效的公网地址。
+把 WorkBuddy 的**图像 / 视频 / 文本**三条能力做成一个**常驻网关**：一个进程同时提供 OpenAI 兼容 API、MCP 接口和网页控制台，支持多账号自动轮询与切换、登录态加密保存、过期自动续期与重新登录引导。另带一个**临时文件上传**（uguu.se）：在控制台拖入文件，换回 3 小时内有效的公网地址。
 
 ```
                  ┌──────────────────────────── 一个常驻进程 (127.0.0.1:8787) ────────────────────────────┐
@@ -19,7 +19,7 @@
 | 浏览器登录 | 控制台点一下 → 跳官方登录页 → 登录完成自动收 token 并入库，**不用手抄 token** |
 | 三合一通道 | 图像（同步）、视频（异步任务 + 可选等待）、文本（SSE 转发或网关拼装）共用一套账号 |
 | 双协议入口 | HTTP API（OpenAI 兼容）+ MCP（JSON-RPC over HTTP，stdin 桥可选） |
-| 多账号 | 登录/导入多个账号，一键切换，也可用 `X-Account` 按请求指定 |
+| 多账号 | 登录/导入多个账号；同站点默认自动轮询与失败切换（账号池），也可用 `X-Account` 固定账号。`/v1/models` 合并国内/国际站点，模型 id 带 `cn/` 或 `intl/` 前缀，下游一次配置即可用两边模型 |
 | 登录态保存 | token 加密落盘，重启不丢；控制台只显示尾号 |
 | 自动续期 | 用 `refreshToken` 调 `/v2/plugin/auth/token/refresh`；上游 401 时刷新后自动重试一次 |
 | 过期引导 | 续期失败标记 `expired`，控制台顶部横幅提示重新登录，API 返回 `relogin: true` |
@@ -176,7 +176,7 @@ npm start                       # http://127.0.0.1:8787
 | GET | `/v1/videos/{task_id}` | 查询视频任务状态与地址 |
 | POST | `/v1/videos/tasks` | 同上，body `{ task_id }`（与上游同形，便于复刻客户端） |
 | POST | `/v1/chat/completions` | OpenAI 兼容对话；`stream:true` 原样转发 SSE，否则网关拼成整条回复 |
-| GET | `/v1/models` | 三类模型一起列，带 `kind` 与模态能力（`architecture.output_modalities` / `modalities.output`）；`?kind=image\|video\|chat` 只列一类 |
+| GET | `/v1/models` | **合并所有已登录站点**（cn / intl）的三类模型，id 形如 `cn/fast-model`、`intl/gpt-6.3-astra`，附 `site` / `base_model` 与模态能力（`architecture.output_modalities` / `modalities.output`）；`?kind=image\|video\|chat` 只列一类、`?site=cn\|intl` 只看一个站点 |
 | GET | `/healthz` | 存活、版本、运行时长（免鉴权） |
 | GET | `/api/models` | 控制台「模型列表」用：三类的默认值与目录（含视频时长/分辨率能力、文本单价） |
 | GET | `/api/api-config` | 控制台「API 接入」用：base_url、鉴权头、端点表、curl/Python/Node 示例；`?reveal=1` 回显明文密钥 |
@@ -269,7 +269,7 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"从1数到5"}],"stream":true}'
 ```
 
-- `model` 支持档位别名：`fast-model`（默认）、`balanced-model`、`deep-model`、`auto`，由上游解析成实际模型（动态映射、跨时段会变，以响应里的 `model` 字段为准，见 8.1）。也可以填不带渠道后缀的具体模型 id（`glm-5.3`、`kimi-k3.1-pro`、`deepseek-v4.1-flash` …）；带 `-volc` / `-lkeap` 等后缀的历史渠道 id 多数已失效，不建议用（见 8.1）。
+- `model` 可直接用 `/v1/models` 返回的**带站点前缀 id**（如 `intl/gpt-6.3-astra`、`cn/deepseek-v4.1-flash`），网关剥离前缀后路由到对应站点；不带前缀的旧 id 仍兼容（先看当前账号站点，没有则自动落到有该模型的站点）。也支持档位别名：`fast-model`（默认）、`balanced-model`、`deep-model`、`auto`，由上游解析成实际模型（动态映射、跨时段会变，以响应里的 `model` 字段为准，见 8.1）；带 `-volc` / `-lkeap` 等后缀的历史渠道 id 多数已失效，不建议用。
 - 转发字段白名单：`temperature`、`top_p`、`max_tokens`、`max_completion_tokens`、`stop`、`presence_penalty`、`frequency_penalty`、`seed`、`response_format`、`tools`、`tool_choice`、`parallel_tool_calls`、`reasoning_effort`、`user`、`logprobs`、`top_logprobs`。
 - **思考强度（`reasoning_effort`）**：`deepseek-v4.1-flash` 认 `minimal` / `low` / `medium` / `high` / `max` / `xhigh` / `ultra` / `none`，网关**原样透传、无需任何配置**。实测同一句「1+1=?」（`max_tokens=32`）：不传 → 无 `reasoning_content`、`reasoning_tokens=0`；`low` → 18；`medium` → 19；`high` → 26。传非法值上游直接 400，网关报 502 `the request parameters were rejected by the model provider`。反向不成立：`thinking:{type:'disabled'}` 这类 DeepSeek 原生字段上游**静默忽略**，要关思考就别传 `reasoning_effort`。客户端档位与请求的对应关系由客户端决定（DSH 的 Default/Off = 不传，Low/Medium/High = 字面值）。
 
@@ -289,7 +289,7 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
   | `kimi-k3-2` | 20 | 20 | 始终思考，档位无效 |
   | `minimax-m3-pay` | 0 | 0 | 接受但不生效 |
 
-  **档位元数据**：旧版账号缓存 `acc-product-config-v3.json` 里没有 `reasoning` / `thinking` 字段，上表靠实测得出。上游 `/v3/config` 已开始给新模型下发 `reasoning`（`kimi-k3.1-pro` 带 `defaultEffort` / `supportedEfforts` / `canDisableThinking`），但 `/v1/models` 目前只输出 id，未把这些字段透给下游；下游要出下拉框，仍在客户端侧声明（DSH 是在 `cordis.patch.yml` 给模型写 `reasoningEfforts`）。
+  **档位元数据**：旧版账号缓存 `acc-product-config-v3.json` 里没有 `reasoning` / `thinking` 字段，上表靠实测得出。上游 `/v3/config` 已开始给新模型下发 `reasoning`（`kimi-k3.1-pro` 带 `defaultEffort` / `supportedEfforts` / `canDisableThinking`），但 `/v1/models` 目前只输出 id、站点与模态字段，未把这些字段透给下游；下游要出下拉框，仍在客户端侧声明（DSH 是在 `cordis.patch.yml` 给模型写 `reasoningEfforts`）。
 - 上游新字段还没适配时，用 `extra_body: {...}` 透传，最后合并、可覆盖。
 - 推理型模型（档位别名当前落到 `hy4` 这类思考型模型）会把思考过程放在 `reasoning_content`，正文 `content` 可能为空；网关两者都保留，非流式响应里 `message.reasoning_content` 可读。别名解析是动态的，以响应里的 `model` 字段为准（见 8.1）。
 - **渠道校验（11128）**：上游按两条规则拦请求，命中就回 `400 · code:11128 · Illegal API invocation from an unapproved channel`，与账号、额度、网络无关。
@@ -301,6 +301,8 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
 ### 4.5 通用：选账号与错误语义
 
 **按请求选账号**：加头 `X-Account: <账号名或id>`。中文名需百分号编码，例如 `X-Account: %E4%B8%BB%E8%B4%A6%E5%8F%B7`；用 id 更省事。
+
+**账号池（默认自动，不用人工切换）**：不传 `X-Account` 时，网关在同站点的多个账号间轮询，并跳过 `expired`、冷却中或余额缓存显示已用尽的账号；遇到鉴权失效、额度不足、限流或该账号未开通该模型时，自动换同站点下一个账号重试（额度类失败冷却 `POOL_COOLDOWN_SEC=60` 秒）。传了 `X-Account` 就只用指定账号，不切换。设 `ACCOUNT_POOL=0` 可关闭池化退回旧行为。带前缀的模型（`cn/...`、`intl/...`）同时决定站点与账号候选池；`X-Account` 站点与模型前缀冲突会直接 400。
 
 **错误语义**（统一 `{error:{message,type,code?,taskId?,relogin?}}`）：
 
@@ -320,7 +322,7 @@ curl -N http://127.0.0.1:8787/v1/chat/completions \
 |---|---|
 | `base_url` | `http://127.0.0.1:8787/v1`（OpenAI SDK 会自动在后面拼 `/images/generations`、`/chat/completions`） |
 | 鉴权 | `Authorization: Bearer <GATEWAY_API_KEY>`；`.env` 留空则不需要 |
-| 多账号 | `X-Account: <账号名或id>`，缺省用「当前」账号 |
+| 多账号 | 默认同站点账号自动轮询/失败切换；`X-Account: <账号名或id>` 可固定账号（不池化）。模型可写 `cn/...` / `intl/...` 指定站点 |
 | 请求体 | `Content-Type: application/json`（`/v1/images/edits` 例外，用 `multipart/form-data`） |
 
 ```python
@@ -734,7 +736,7 @@ id 前缀决定协议，所以网关留了 `WB_MODEL_BRANCH=auto|hunyuan|openai`
 
 `hy-image-3.5-preview` 这个 id **不存在**（上游 400 / `code:14401 route config not found`），真实路由是 `hy-image-3.5`；后者能正常出图，但上游目录与客户端 product.json 都不列它，所以走 `KNOWN_UNLISTED_MODELS` 手工登记进目录（见 8.2）。
 
-**模型 id 不是硬编码**：`/v1/models` 的目录来自上游 `GET /v3/config`（见 8.2），拿不到时才回退本机 `product.json`。客户端自己也是从产品配置 `models[]` 里筛 `tags` 含 `text-to-image` / `image-to-image` 的条目取第一个，兜底 `hunyuan-image-v3.0`。填到 `DEFAULT_IMAGE_MODEL` 的 id 网关不校验是否存在，由上游裁决。
+**模型 id 不是硬编码**：`/v1/models` 的目录来自各站点上游 `GET /v3/config`（见 8.2），以 `cn/`、`intl/` 前缀合并输出；拿不到时才回退本机 `product.json`。客户端自己也是从产品配置 `models[]` 里筛 `tags` 含 `text-to-image` / `image-to-image` 的条目取第一个，兜底 `hunyuan-image-v3.0`。填到 `DEFAULT_IMAGE_MODEL` 的 id 网关不校验是否存在，由上游裁决。
 
 ### 8.1 模型命名与分类（为什么目录里长这样）
 
@@ -986,6 +988,7 @@ wb-gateway/
 │  ├─ checkin.mjs             # 签到领积分：status / claim / claimAll
 │  ├─ auto-checkin.mjs        # 自动签到：每日定时、启动补签、失败重试、状态落盘
 │  ├─ credits.mjs             # 积分余额 + 到期提醒：汇总 / 资源包明细 / TTL 缓存
+│  ├─ pool.mjs                # 账号池：同站点多账号轮询、冷却与失败切换
 │  ├─ uploads.mjs             # 临时上传：hash 索引缓存（SHA-256/MD5、LRU、TTL）+ uguu.se 客户端
 │  ├─ sse.mjs                 # SSE 读流 + chat chunk 合并成整条回复
 │  └─ logger.mjs              # 环形日志 + SSE + 按天落盘
