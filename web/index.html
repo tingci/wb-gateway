@@ -248,6 +248,7 @@
         <span><i>图像</i><b id="modelImg">-</b></span>
         <span><i>视频</i><b id="modelVid">-</b></span>
         <span><i>文本</i><b id="modelChat">-</b></span>
+        <span><i>模型目录</i><b id="catalogSite">-</b></span>
         <span><i>监听</i><b id="listen">-</b></span>
       </div>
 
@@ -429,6 +430,7 @@ const fmtLeft = (ts) => {
   return `${Math.round(d / 86400_000)} 天后`;
 };
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const siteName = (id) => (id === 'intl' ? '国际版 · workbuddy.ai' : '国内版 · workbuddy.cn');
 /** 积分展示：整数不带小数，有小数保留两位（3521.31 → 3,521.31） */
 const fmtCredit = (n) => {
   const v = Number(n);
@@ -596,6 +598,9 @@ async function render() {
   $('modelImg').textContent = models.image || st.model || '—';
   $('modelVid').textContent = models.video || '—';
   $('modelChat').textContent = models.chat || '—';
+  // 模型目录站点：切换账号后 render() 重跑，这里会同步反映当前是哪版模型
+  const catSite = st.catalog?.site;
+  $('catalogSite').textContent = catSite === 'intl' ? '国际版' : (catSite === 'cn' ? '国内版' : '—');
   $('listen').textContent = st.listen;
   renderEndpoints(st);
 
@@ -705,7 +710,17 @@ document.addEventListener('click', async (e) => {
 
   btn.disabled = true;
   try {
-    if (act === 'activate') { await api(`/api/accounts/${id}/activate`, { method: 'POST' }); toast('已切换账号'); }
+    if (act === 'activate') {
+      await api(`/api/accounts/${id}/activate`, { method: 'POST' });
+      // 目录跟随当前账号：activate 接口已在服务端强制刷新目录，
+      // 若模型弹窗正开着就同步重载，让用户立刻看到新账号可用模型。
+      if (modalKind() === 'models') {
+        await openModels();
+        toast('已切换账号，模型列表已更新');
+      } else {
+        toast('已切换账号');
+      }
+    }
     if (act === 'verify') {
       const r = await fetch(`/api/accounts/${id}/verify`, { method: 'POST' }).then((x) => x.json());
       toast(r.ok ? `探活通过，上游账号数 ${r.accounts}` : `探活失败：${r.error}`, !r.ok);
@@ -909,11 +924,13 @@ function openModal(title, html, opts = {}) {
   $('modalTitle').textContent = title;
   $('modalBody').innerHTML = html;
   $('modal').classList.add('show');
+  $('modal').dataset.kind = opts.kind || ''; // 标记弹窗类型，供账号切换后定向刷新
   const box = document.querySelector('.modal-box');
   if (box) box.classList.toggle('wide', !!opts.wide);
   $('modalBody').scrollTop = 0;
 }
-function closeModal() { $('modal').classList.remove('show'); }
+function closeModal() { $('modal').classList.remove('show'); $('modal').dataset.kind = ''; }
+function modalKind() { return $('modal').classList.contains('show') ? ($('modal').dataset.kind || '') : ''; }
 
 $('modalClose').onclick = closeModal;
 $('modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
@@ -1038,9 +1055,19 @@ async function openApiConfig(reveal = false) {
 }
 
 async function openModels() {
-  openModal('模型列表', '<div class="muted">加载中…</div>', { wide: true });
+  const reopened = modalKind() === 'models'; // 切换账号后自动重开，保留在模型弹窗内
+  openModal('模型列表', '<div class="muted">加载中…</div>', { wide: true, kind: 'models' });
   try {
     const d = await api('/api/models');
+    const cs = d.catalogSource || {};
+    const site = cs.site || 'cn';
+    const fetched = cs.fetchedAt ? new Date(cs.fetchedAt).toLocaleString('zh-CN', { hour12: false }) : '—';
+    // 目录跟随当前账号站点：一眼确认当前列的是哪一版、哪个账号的模型。
+    const banner = `<div class="banner-ok" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <span>当前目录：<b>${esc(siteName(site))}</b> · 来源 ${esc(cs.account || '本机配置')} · 更新于 ${esc(fetched)}
+        <span class="muted" style="font-size:11.5px">（切换账号后自动更新为对应版本）</span></span>
+      <button id="btnModelRefresh" style="white-space:nowrap">刷新目录</button>
+    </div>`;
 
     const imgRows = (d.images || d.catalog || []).map((m) => `<tr class="model-row" data-id="${esc(m.id)}">
         <td class="mono">${esc(m.id)}${m.isDefault ? ' <span class="pill pill-on">默认</span>' : ''}</td>
@@ -1093,6 +1120,7 @@ async function openModels() {
       </tr>`).join('');
 
     openModal('模型列表', `
+      ${banner}
       <div style="margin-bottom:12px">
         <input id="modelFilter" placeholder="过滤：输入 model id 或名称关键字…" autocomplete="off" />
       </div>
@@ -1137,7 +1165,20 @@ async function openModels() {
 
       <div class="section-label"><span>说明</span></div>
       <div class="muted" style="font-size:12px;line-height:1.7">目录只表示"客户端认识哪些 id"，不代表你有权限调用。改默认模型用 .env 的 <span class="mono">DEFAULT_IMAGE_MODEL</span> / <span class="mono">DEFAULT_VIDEO_MODEL</span> / <span class="mono">DEFAULT_CHAT_MODEL</span> 后重启；单次覆盖用请求体的 <span class="mono">model</span> 字段（图像受白名单约束）。</div>
-    `, { wide: true });
+    `, { wide: true, kind: 'models' });
+
+    // 刷新目录：先让服务端对齐当前账号站点，再重新拉取列表
+    $('btnModelRefresh').onclick = async (ev) => {
+      const b = ev.currentTarget;
+      b.disabled = true; b.textContent = '刷新中…';
+      try {
+        await api('/api/catalog/refresh', { method: 'POST' });
+        await openModels();
+      } catch (err) {
+        toast(`刷新失败：${err.message}`, true);
+        b.disabled = false; b.textContent = '刷新目录';
+      }
+    };
 
     // 过滤：同时作用于三张表，纯前端，不发请求
     const filter = $('modelFilter');
@@ -1157,7 +1198,7 @@ async function openModels() {
       }
     };
   } catch (e) {
-    openModal('模型列表', `<div class="muted">加载失败：${esc(e.message)}</div>`, { wide: true });
+    openModal('模型列表', `<div class="muted">加载失败：${esc(e.message)}</div>`, { wide: true, kind: 'models' });
   }
 }
 
