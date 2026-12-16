@@ -1,0 +1,7 @@
+# 行尾约定
+# 批处理必须 CRLF：cmd.exe 按 CRLF 切分批次行，纯 LF 会让多行错位拼接，
+# 表现为双击后窗口一闪而过、服务没起来。检出时也不要转成 LF。
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+* text=auto

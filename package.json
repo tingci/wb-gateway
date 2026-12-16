@@ -1,0 +1,19 @@
+{
+  "name": "wb-gateway",
+  "version": "2.6.0",
+  "private": true,
+  "type": "module",
+  "description": "常驻媒体网关：图像 / 视频 / 文本三合一，OpenAI 兼容 API + MCP 接口 + 多账号控制台",
+  "engines": {
+    "node": ">=20.6"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "mcp": "node --env-file-if-exists=.env mcp-server.mjs",
+    "doctor": "node --env-file-if-exists=.env scripts/doctor.mjs",
+    "doctor:live": "node --env-file-if-exists=.env scripts/doctor.mjs --live",
+    "probe": "node --env-file-if-exists=.env scripts/probe-channels.mjs",
+    "diag:channel": "node --env-file-if-exists=.env scripts/diag-channel.mjs",
+    "replay:chat": "node --env-file-if-exists=.env scripts/replay-chat.mjs"
+  }
+}

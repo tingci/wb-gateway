@@ -1,0 +1,14 @@
+node_modules/
+.env
+data/
+data-test-*/
+*.log
+
+# 编辑器 / 工具本地产物
+.workbuddy/
+.playwright-mcp/
+.DS_Store
+
+# 临时诊断脚本与探针（可能含真实请求数据）
+tmp/
+
