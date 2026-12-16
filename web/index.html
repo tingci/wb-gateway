@@ -306,10 +306,20 @@
         <div><label>账号名称（可留空，自动取账号信息）</label><input id="lLabel" placeholder="例如：主账号" /></div>
         <div style="display:flex;align-items:flex-end"><button class="primary" id="btnOauth" style="width:100%">打开登录页并等待结果</button></div>
       </div>
-      <div id="loginState" class="muted" style="font-size:12.5px">选择站点后点击登录：会在新标签页打开对应版本的 WorkBuddy 登录页，登录完成后本页自动保存账号。国内版与国际版账号体系相互独立。</div>
-      <div style="margin-top:8px;display:flex;gap:10px;align-items:center">
+      <div id="loginState" class="muted" style="font-size:12.5px">选择站点后点击登录：会在新标签页打开对应版本的 WorkBuddy 登录页，登录完成后本页自动保存账号。国内版与国际版账号体系相互独立；同一账号重复登录只会刷新登录态，不会重复新增。</div>
+      <details style="margin-top:10px;font-size:12.5px">
+        <summary style="cursor:pointer;color:var(--muted-foreground)">登录更多不同账号（Google / GitHub / 手机号）</summary>
+        <div class="muted" style="line-height:1.8;margin-top:8px;font-size:12.5px">
+          浏览器会记住已登录的 Google / GitHub 会话，直接点登录往往又授权到同一个账号。要登录<b>另一个</b>账号，选一种方式：<br>
+          1. <b>无痕 / 隐私窗口</b>（推荐）：按 <span class="mono">Ctrl+Shift+N</span>（Chrome/Edge）或 <span class="mono">Cmd+Shift+N</span>（Mac）打开，再点本页「打开登录页」；<br>
+          2. <b>先退出旧账号</b>：在 workbuddy.ai / workbuddy.cn 登录页退出当前账号后再登录；<br>
+          3. <b>复制链接</b>：点「打开登录页」后会出现「复制登录链接」，粘贴到无痕窗口地址栏打开。<br>
+          同一个 state 链接可在任意窗口完成，谁先登录完成本页就保存谁。不同账号请用不同站点或不同浏览器会话。
+        </div>
+      </details>
+      <div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
         <a id="loginLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12.5px">登录页没自动打开？点这里</a>
-        <button id="btnCopyLink" style="display:none">复制登录链接</button>
+        <button id="btnCopyLink" style="display:none">复制登录链接（粘贴到无痕窗口）</button>
       </div>
     </div>
 
@@ -819,10 +829,14 @@ async function pollOauth(id) {
       return;
     }
     if (s.status === 'done') {
-      $('loginState').textContent = `登录成功，账号「${r.account?.label || s.label}」已保存。`;
+      const who = r.account?.label || s.label;
+      const tip = s.reused
+        ? `该账号已登记过，本次仅刷新登录态（未重复新增）。`
+        : `新账号已保存。`;
+      $('loginState').textContent = `登录成功，账号「${who}」${tip}`;
       $('loginLink').style.display = 'none';
       $('btnCopyLink').style.display = 'none';
-      toast('登录成功，已保存账号');
+      toast(s.reused ? '已更新该账号登录态（未重复新增）' : '登录成功，已保存账号');
       setIntervalReset();
       render();
       return;
