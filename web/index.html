@@ -304,17 +304,17 @@
       <div class="row">
         <div><label>站点</label><select id="lSite"><option value="cn">国内版（workbuddy.cn）</option><option value="intl">国际版（workbuddy.ai）</option></select></div>
         <div><label>账号名称（可留空，自动取账号信息）</label><input id="lLabel" placeholder="例如：主账号" /></div>
-        <div style="display:flex;align-items:flex-end"><button class="primary" id="btnOauth" style="width:100%">打开登录页并等待结果</button></div>
+        <div style="display:flex;align-items:flex-end;gap:8px"><button class="primary" id="btnOauth" style="flex:1" title="在当前浏览器新标签页打开登录页">打开登录页并等待结果</button><button id="btnOauthLink" style="flex:1" title="不自动在当前浏览器打开，只生成链接；复制到无痕窗口登录另一个账号">生成链接（无痕登其他号）</button></div>
       </div>
       <div id="loginState" class="muted" style="font-size:12.5px">选择站点后点击登录：会在新标签页打开对应版本的 WorkBuddy 登录页，登录完成后本页自动保存账号。国内版与国际版账号体系相互独立；同一账号重复登录只会刷新登录态，不会重复新增。</div>
       <details style="margin-top:10px;font-size:12.5px">
         <summary style="cursor:pointer;color:var(--muted-foreground)">登录更多不同账号（Google / GitHub / 手机号）</summary>
         <div class="muted" style="line-height:1.8;margin-top:8px;font-size:12.5px">
           浏览器会记住已登录的 Google / GitHub 会话，直接点登录往往又授权到同一个账号。要登录<b>另一个</b>账号，选一种方式：<br>
-          1. <b>无痕 / 隐私窗口</b>（推荐）：按 <span class="mono">Ctrl+Shift+N</span>（Chrome/Edge）或 <span class="mono">Cmd+Shift+N</span>（Mac）打开，再点本页「打开登录页」；<br>
+          1. <b>无痕 / 隐私窗口</b>（推荐）：按 <span class="mono">Ctrl+Shift+N</span>（Chrome/Edge）或 <span class="mono">Cmd+Shift+N</span>（Mac）打开无痕窗口；回到本页点<b>「生成链接（无痕登其他号）」</b>（不会在当前浏览器打开），再把复制的链接粘贴到无痕窗口地址栏打开并登录；<br>
           2. <b>先退出旧账号</b>：在 workbuddy.ai / workbuddy.cn 登录页退出当前账号后再登录；<br>
-          3. <b>复制链接</b>：点「打开登录页」后会出现「复制登录链接」，粘贴到无痕窗口地址栏打开。<br>
-          同一个 state 链接可在任意窗口完成，谁先登录完成本页就保存谁。不同账号请用不同站点或不同浏览器会话。
+          3. <b>手动复制</b>：若剪贴板未自动写入，点下方「复制登录链接」再粘贴到无痕窗口。<br>
+          <b>注意</b>：同一个登录链接只能被<b>第一个</b>完成登录的窗口兑换。若当前浏览器（已登录旧账号）也打开了这个链接，会抢先绑定旧账号——表现就是提示「已更新登录态」而不是新增。所以登录另一个账号时请用「生成链接」而不是「打开登录页」。
         </div>
       </details>
       <div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -762,17 +762,25 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-async function startOauth() {
-  const btn = $('btnOauth');
+async function startOauth(mode = 'open') {
+  // mode='link'：不打开当前浏览器标签页，只生成链接（给无痕窗口用）。
+  // 否则当前浏览器若已登录旧账号，会抢先兑换 state，导致无痕里登的新账号被"吞掉"。
+  const linkOnly = mode === 'link';
+  const btn = $(linkOnly ? 'btnOauthLink' : 'btnOauth');
+  const otherBtn = $(linkOnly ? 'btnOauth' : 'btnOauthLink');
   btn.disabled = true;
+  otherBtn.disabled = true;
 
-  // 关键：必须在点击事件的同步阶段开窗。一旦 await，浏览器会丢失用户手势，
-  // window.open 会被当作非用户触发的弹窗直接拦截。
-  const win = window.open('about:blank', '_blank');
-  if (win) {
-    try {
-      win.document.write('<title>正在打开登录页…</title><p style="font:14px -apple-system,Segoe UI,sans-serif;padding:24px;color:#444">正在获取 WorkBuddy 登录地址，请稍候…</p>');
-    } catch {}
+  let win = null;
+  if (!linkOnly) {
+    // 关键：必须在点击事件的同步阶段开窗。一旦 await，浏览器会丢失用户手势，
+    // window.open 会被当作非用户触发的弹窗直接拦截。
+    win = window.open('about:blank', '_blank');
+    if (win) {
+      try {
+        win.document.write('<title>正在打开登录页…</title><p style="font:14px -apple-system,Segoe UI,sans-serif;padding:24px;color:#444">正在获取 WorkBuddy 登录地址，请稍候…</p>');
+      } catch {}
+    }
   }
 
   const showLink = (url) => {
@@ -788,7 +796,15 @@ async function startOauth() {
     const s = r.session;
     showLink(s.authUrl);
 
-    if (win) {
+    if (linkOnly) {
+      $('loginState').textContent = '已生成登录链接（当前浏览器未打开）：请复制后粘贴到无痕窗口完成登录，本页会自动等待结果…';
+      let copied = false;
+      try { await navigator.clipboard.writeText(s.authUrl); copied = true; } catch {}
+      $('loginState').textContent = copied
+        ? '登录链接已复制：请到无痕 / 其他浏览器窗口粘贴打开并登录，本页会自动等待结果…'
+        : '登录链接已生成：请点下方「复制登录链接」，粘贴到无痕 / 其他浏览器窗口打开并登录…';
+      toast(copied ? '链接已复制，请到无痕窗口打开' : '链接已生成，请点「复制登录链接」');
+    } else if (win) {
       win.location.replace(s.authUrl);
       $('loginState').textContent = '已打开登录页，等待你在浏览器完成登录…';
     } else {
@@ -804,6 +820,7 @@ async function startOauth() {
     toast('发起失败：' + msg, true);
   } finally {
     btn.disabled = false;
+    otherBtn.disabled = false;
   }
 }
 
@@ -856,7 +873,8 @@ function setIntervalReset() {
   pollTimer = setInterval(() => render().catch(() => {}), 5000);
 }
 
-$('btnOauth').onclick = startOauth;
+$('btnOauth').onclick = () => startOauth('open');
+$('btnOauthLink').onclick = () => startOauth('link');
 
 /* ② 「更新 Token」用：进入"替换某个已有账号凭据"的状态，避免误以为在新增账号 */
 function showEditBanner(label) {
