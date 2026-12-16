@@ -2483,6 +2483,11 @@ const server = http.createServer(async (req, res) => {
         if (method === 'POST' && action === 'activate') {
           const view = store.activate(id);
           logger.info(`已切换到账号「${view.label}」`);
+          // 模型目录跟随当前账号站点：切账号后立即对齐（失败不影响切换结果）。
+          // 目录读取 get() 本身也会检测站点漂移，这里是主动提前拉一次。
+          try { await PRODUCT_CATALOG.refresh({ force: true }); } catch (e) {
+            logger.warn(`切换账号后刷新模型目录失败：${e.message}`);
+          }
           return sendJson(res, 200, { account: view });
         }
 

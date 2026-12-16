@@ -445,13 +445,20 @@ GET /api/models
 POST /api/catalog/refresh
 ```
 
-换账号或上游上新后调用，**无需重启进程**。
+换账号或上游上新后调用，**无需重启进程**。实际上切换账号时网关已自动刷新，此接口用于手动强制对齐。
 
 ```json
 { "ok": true, "catalogSource": { "source": "upstream" }, "counts": { "images": 5, "videos": 3, "texts": 52, "internal": 0 }, "errors": [] }
 ```
 
 `ok:false` 表示这次没拿到上游目录（沿用了旧缓存），原因看 `errors`。
+
+**目录跟随当前账号站点**：`/v1/models` 列出的模型来自「当前激活账号所属站点」的 `GET /v3/config`，缓存按站点隔离（`product-catalog.json` = 国内版，`product-catalog-intl.json` = 国际版）。因此：
+
+- 切到国际版账号后，列表变为 workbuddy.ai 的可售模型（含 Claude / GPT / Gemini 等），并通过控制台「切换」账号自动触发刷新；也可手动调本接口。
+- `catalogSource.site` 标明当前目录属于哪个站点（`cn` / `intl`），便于排查"为什么看不到某模型"。
+- 两个站点的账号不混用：拉国际目录时只轮换国际版账号，不会用国内账号误拉国内目录。
+- 下游选择模型只传 `model`（id 或档位别名），网关按该账号的站点域名转发；列表只是"有哪些可选"的提示，与调用路由解耦。
 
 ---
 
