@@ -22,6 +22,7 @@ import { delimiter, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { PROJECT_ROOT, fromRoot, loadDotenv, resolveUserPath } from './lib/paths.mjs';
+import { buildSites, siteViews, resolveSite, DEFAULT_SITE_ID } from './lib/sites.mjs';
 
 import { AccountStore } from './lib/store.mjs';
 import { ProductCatalog, clientInstallRoots } from './lib/catalog.mjs';
@@ -95,6 +96,17 @@ const CONFIG = {
   prefixPath: env.WB_PREFIX_PATH ?? '/plugin',
   platform: env.WB_PLATFORM || 'workbuddy',
   launchSchema: env.WB_LAUNCH_SCHEMA || '',
+  // 站点（国内版 / 国际版）：默认站点始终是 cn，登录流程与历史逐字节一致。
+  // WB_SITES_JSON 可覆盖/新增站点定义（JSON 对象：{ intl: { baseUrl, platform, ... } }）。
+  siteOverrides: (() => {
+    if (!env.WB_SITES_JSON) return null;
+    try {
+      const o = JSON.parse(env.WB_SITES_JSON);
+      return o && typeof o === 'object' && !Array.isArray(o) ? o : null;
+    } catch {
+      return null;
+    }
+  })(),
   modelBranch: env.WB_MODEL_BRANCH || 'auto',
   timeoutMs: env.UPSTREAM_TIMEOUT_MS,
   // 相对路径一律按项目根解析（不随启动目录漂移）；需要放到别处就写绝对路径
@@ -139,6 +151,9 @@ const CONFIG = {
   version: '2.6.0',
 };
 
+// 站点表一次构建，供登录 / 鉴权 / 控制台共用；默认内置 cn + intl，可被 WB_SITES_JSON 覆盖。
+const SITES = buildSites(CONFIG.siteOverrides || undefined);
+
 const logger = createLogger({ level: CONFIG.logLevel, logDir: CONFIG.logDir, keepDays: CONFIG.logKeepDays });
 // 值写错不能静默：非法字符串一律回落 warn，这条提示必然看得见
 if (!LOG_LEVEL.valid) {
@@ -174,7 +189,7 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 }
 
 const store = new AccountStore(CONFIG.dataDir);
-const auth = new AuthService({ store, baseUrl: CONFIG.baseUrl, prefixPath: CONFIG.prefixPath, logger });
+const auth = new AuthService({ store, baseUrl: CONFIG.baseUrl, prefixPath: CONFIG.prefixPath, logger, sites: SITES });
 /** 计费类接口（签到 / 积分余额）共用的客户端 */
 const billing = createBillingClient({ auth, baseUrl: CONFIG.baseUrl, timeoutMs: Number(CONFIG.timeoutMs || 30_000) });
 const login = new LoginManager({
@@ -183,6 +198,7 @@ const login = new LoginManager({
   platform: CONFIG.platform,
   launchSchema: CONFIG.launchSchema,
   pollMs: CONFIG.loginPollMs,
+  sites: SITES,
   store,
   logger,
 });
@@ -366,6 +382,8 @@ function publicStatus() {
       baseUrl: CONFIG.baseUrl,
       prefixPath: CONFIG.prefixPath,
       platform: CONFIG.platform,
+      sites: siteViews(SITES), // 登录弹窗的站点下拉数据源；纯增量，不影响既有字段
+      defaultSite: DEFAULT_SITE_ID,
       healthIntervalMin: CONFIG.healthIntervalMin,
       dataDir: CONFIG.dataDir,
       channelCompat: CONFIG.channelCompat,
@@ -2378,7 +2396,8 @@ const server = http.createServer(async (req, res) => {
       if (method === 'POST' && path === '/api/oauth/start') {
         const body = await readJson(req);
         try {
-          const session = await login.start({ label: body.label || '' });
+          // site 可选：不传=默认国内版，与历史调用完全一致；传 intl 走国际版。
+          const session = await login.start({ label: body.label || '', site: body.site || null });
           return sendJson(res, 201, { session });
         } catch (e) {
           throw httpError(502, `发起登录失败：${e.message}`);
@@ -2407,8 +2426,13 @@ const server = http.createServer(async (req, res) => {
       if (method === 'POST' && path === '/api/accounts') {
         const body = await readJson(req);
         if (!body.accessToken) throw httpError(400, 'accessToken 不能为空');
+        // 站点可选：给出 site 时按站点表补 baseUrl/platform，便于手工导入国际版账号。
+        const manualSite = body.site ? resolveSite(body.site, SITES) : null;
         const view = store.upsert({
           label: body.label,
+          site: manualSite ? manualSite.id : undefined,
+          baseUrl: body.baseUrl?.trim() || (manualSite ? manualSite.baseUrl : undefined),
+          platform: body.platform?.trim() || (manualSite ? manualSite.platform : undefined),
           accessToken: body.accessToken.trim(),
           refreshToken: body.refreshToken?.trim(),
           uid: body.uid?.trim(),

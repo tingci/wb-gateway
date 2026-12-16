@@ -4,8 +4,11 @@
  * 图像 / 视频 / 文本三个适配器共用同一套身份头与会话头，
  * 避免三处各写一遍、改一处漏两处。
  *
- * 账号对象：{ accessToken, uid, domain, enterpriseId, idSource, authMethod }
+ * 账号对象：{ accessToken, uid, domain, enterpriseId, idSource, authMethod, site, baseUrl }
  * 抛出的错误带 upstreamStatus，供鉴权层识别 401/403 并触发续期重试。
+ *
+ * 域名路由：postJson 每次调用都按 account.baseUrl 选择上游主机（国际版账号落在
+ * workbuddy.ai），未带该字段时回落构造时的默认 baseUrl——老账号行为逐字节不变。
  */
 
 const DEFAULT_HEADERS = {
@@ -95,7 +98,10 @@ export function createUpstreamClient(cfg = {}) {
    * 网络层错误原样抛出；HTTP 非 2xx 与业务 `code !== 0` 统一包装。
    */
   async function postJson(path, body, account, { timeoutMs, signal, session = true } = {}) {
-    const res = await fetch(`${base}${path}`, {
+    // 逐账号路由：国际版账号（site=intl）登录时记录了 workbuddy.ai，走自己的后端；
+    // 老账号没有 baseUrl，继续用构造时的默认 base，行为不变。
+    const host = String(account?.baseUrl || base).replace(/\/+$/, '');
+    const res = await fetch(`${host}${path}`, {
       method: 'POST',
       headers: bearerHeaders(account, { session }),
       body: JSON.stringify(body ?? {}),

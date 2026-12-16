@@ -301,10 +301,11 @@
     <div class="card">
       <h2>① 浏览器登录 <span class="muted" style="font-weight:400;font-size:12px">推荐，无需手抄 token</span></h2>
       <div class="row">
+        <div><label>站点</label><select id="lSite"><option value="cn">国内版（workbuddy.cn）</option><option value="intl">国际版（workbuddy.ai）</option></select></div>
         <div><label>账号名称（可留空，自动取账号信息）</label><input id="lLabel" placeholder="例如：主账号" /></div>
         <div style="display:flex;align-items:flex-end"><button class="primary" id="btnOauth" style="width:100%">打开登录页并等待结果</button></div>
       </div>
-      <div id="loginState" class="muted" style="font-size:12.5px">点击后会在新标签页打开 WorkBuddy 登录页，登录完成后本页自动保存账号。</div>
+      <div id="loginState" class="muted" style="font-size:12.5px">选择站点后点击登录：会在新标签页打开对应版本的 WorkBuddy 登录页，登录完成后本页自动保存账号。国内版与国际版账号体系相互独立。</div>
       <div style="margin-top:8px;display:flex;gap:10px;align-items:center">
         <a id="loginLink" href="#" target="_blank" rel="noopener" style="display:none;font-size:12.5px">登录页没自动打开？点这里</a>
         <button id="btnCopyLink" style="display:none">复制登录链接</button>
@@ -671,8 +672,10 @@ async function render() {
       creditCell += `<div style="font-size:11.5px;color:var(--amber);white-space:nowrap" title="${esc(exTip)}">${ex.count} 笔 ${fmtCredit(ex.totalLeft)} · ${expiryDays} 天内到期</div>`;
     }
 
+    const siteBadge = (a.site && a.site !== 'cn')
+      ? ` <span class="badge b-unk" style="margin-left:6px" title="国际版 workbuddy.ai">国际版</span>` : '';
     return `<tr class="${a.current ? 'cur' : ''}">
-      <td><div>${esc(a.label)}${a.current ? ' <span class="badge b-ok" style="margin-left:6px">当前</span>' : ''}</div>
+      <td><div>${esc(a.label)}${a.current ? ' <span class="badge b-ok" style="margin-left:6px">当前</span>' : ''}${siteBadge}</div>
           <div class="mono muted">${esc(a.uid || '—')} · 尾号 ${esc(a.tokenTail)}${a.hasRefreshToken ? ' · 可续期' : ''}</div></td>
       <td>${badge}</td>
       <td class="nowrap">${creditCell}</td>
@@ -755,7 +758,8 @@ async function startOauth() {
   };
 
   try {
-    const r = await api('/api/oauth/start', { method: 'POST', body: JSON.stringify({ label: $('lLabel').value.trim() }) });
+    const site = ($('lSite')?.value || 'cn').trim();
+    const r = await api('/api/oauth/start', { method: 'POST', body: JSON.stringify({ label: $('lLabel').value.trim(), site }) });
     const s = r.session;
     showLink(s.authUrl);
 

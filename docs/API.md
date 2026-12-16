@@ -839,7 +839,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/accounts` | 列出账号（凭据加密存储，不回传明文） |
-| POST | `/api/accounts` | 新增；请求体 `{ accessToken, refreshToken?, label?, uid?, domain?, type?, enterpriseId? }`，成功 `201` |
+| POST | `/api/accounts` | 新增；请求体 `{ accessToken, refreshToken?, label?, uid?, domain?, type?, enterpriseId?, site?, baseUrl?, platform? }`，成功 `201`。`site` 取 `cn`/`intl`，给出时按站点表自动补 `baseUrl`/`platform` |
 | PATCH | `/api/accounts/{id}` | 局部更新，未提供的字段沿用旧值 |
 | DELETE | `/api/accounts/{id}` | 删除 |
 | POST | `/api/accounts/{id}/activate` | 切换为"当前"账号 |
@@ -975,12 +975,25 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/oauth/start` | 发起登录，`{ label? }`，返回 `201` + `{ session }` |
+| POST | `/api/oauth/start` | 发起登录，`{ label?, site? }`，返回 `201` + `{ session }` |
 | GET | `/api/oauth/status?id=<id>` | 轮询状态；成功后附 `account` 视图 |
 | POST | `/api/oauth/cancel` | 取消，`{ id }` |
 | GET | `/api/oauth/sessions` | 列出进行中的会话 |
 
 会话由网关按 `LOGIN_POLL_MS`（默认 1200ms）轮询上游，前端只需按自己的节奏查 `status`。
+
+**站点（`site`）**：登录协议对国内版 / 国际版完全一致，差异只在域名与 `platform` 参数。`site` 取值：
+
+| 值 | 版本 | 域名 | platform | 说明 |
+|---|---|---|---|---|
+| `cn`（默认，省略同此） | 国内版 | `https://www.workbuddy.cn` | `workbuddy` | 与历史行为一致 |
+| `intl` | 国际版 | `https://www.workbuddy.ai` | `workbuddy-ai` | Google / GitHub OAuth 登录页 |
+
+- 不传 `site` 时等同于 `cn`，历史调用方与接口契约不变。
+- 站点在会话创建时锁定：申请 state、轮询 token、拉取账号全程使用同一站点的域名，避免跨站点串号。
+- 登录成功后账号记录 `site` / `baseUrl` / `platform`，后续该账号的所有调用（续期、探活、图像/视频/文本、计费）都按此域名路由；老账号无这些字段则继续走默认国内域名。
+- 两个版本账号体系相互独立，同邮箱在两版是不同账号，积分不互通。
+- 可用站点清单见 `GET /api/status` 的 `config.sites`（`[{ id, label, baseUrl, platform, default }]`）；域名可用 `WB_SITES_JSON` 覆盖。
 
 ---
 
