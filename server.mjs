@@ -218,13 +218,14 @@ const credits = new CreditsService({
   ttlMs: CONFIG.creditsTtlSec * 1000,
   expiryTtlMs: CONFIG.creditsExpiryTtlSec * 1000,
 });
-/** 账号池：同站点多账号自动轮询 + 失败切换 */
+/** 账号池：同站点多账号自动轮询 + 失败切换；控制台策略存 data/pool.json（热生效） */
 const pool = new AccountPool({
   store,
   credits,
   logger,
   enabled: CONFIG.accountPool,
   cooldownMs: CONFIG.poolCooldownSec * 1000,
+  file: join(CONFIG.dataDir, 'pool.json'),
 });
 
 /**
@@ -1073,12 +1074,15 @@ function resolveModelRequest(req, rawModel) {
     explicit: !!explicit,
     accounts: plan.accounts,
     pooled: plan.pooled,
+    pinMode: plan.pinMode || null,
   };
 }
 
 function logPoolPick(route, account) {
-  if (!route?.pooled || route.explicit) return;
-  logger.info(`账号池[${route.siteId}] 选用「${account.label}」处理 ${route.rawModel}（候选 ${route.accounts.length} 个）`);
+  if (!route || route.explicit) return;
+  if (!route.pooled && !route.pinMode) return;
+  const pin = route.pinMode === 'single' ? '仅用指定账号' : route.pinMode === 'prefer' ? '优先消耗指定账号' : '';
+  logger.info(`账号池[${route.siteId}]${pin ? `（${pin}）` : ''} 选用「${account.label}」处理 ${route.rawModel}（候选 ${route.accounts.length} 个）`);
 }
 
 /** 失败后是否值得换池内下一个账号再试 */
@@ -2257,6 +2261,17 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, buildMcpConfig());
       }
       if (method === 'GET' && path === '/api/accounts') return sendJson(res, 200, { accounts: store.all() });
+
+      // 账号调用策略：默认同站点号池；可热切换为「优先消耗」或「仅使用」指定账号（写入 data/pool.json）
+      if (method === 'GET' && path === '/api/pool') return sendJson(res, 200, { pool: pool.status() });
+      if (method === 'POST' && path === '/api/pool') {
+        if (!pool.isEnabled()) {
+          throw httpError(400, '账号池已通过 ACCOUNT_POOL=0 关闭，无法切换调用策略；请先在 .env 中开启并重启');
+        }
+        const body = await readJson(req).catch(() => ({}));
+        const view = pool.updateSettings({ mode: body.mode, accountId: body.accountId });
+        return sendJson(res, 200, { ok: true, pool: view });
+      }
       if (method === 'GET' && path === '/api/logs') return sendJson(res, 200, { logs: logger.recent(120) });
 
       /* ---------- 临时文件上传（uguu.se） ---------- */
@@ -3003,6 +3018,11 @@ server.listen(CONFIG.port, CONFIG.host, () => {
     logger.info(`已加载 ${accounts.length} 个账号，当前：${accounts.find((a) => a.current)?.label || '无'}`);
     const expired = accounts.filter((a) => a.status === 'expired');
     if (expired.length) logger.warn(`${expired.length} 个账号已过期，请在控制台重新登录`);
+    const ps = pool.status();
+    if (ps.enabled && ps.effectiveMode !== 'pool') {
+      const modeText = ps.effectiveMode === 'single' ? '仅使用指定账号' : '优先消耗指定账号';
+      logger.info(`账号池策略：${modeText}「${ps.accountLabel}」（站点 ${ps.accountSite}），其它站点仍按号池轮询`);
+    }
   } else if (CONFIG.provider === 'workbuddy') {
     logger.warn('还没有任何账号，请打开控制台导入登录态');
   }

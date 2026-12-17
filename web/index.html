@@ -134,6 +134,18 @@
   .pill-on{background:#EAF3EC;color:#2C6B44;border-color:#BFD9C8}
   .credit-v{font-family:var(--mono);font-size:13.5px;color:#22221F}
   .banner-ok{background:#EAF3EC;border:1px solid #BFD9C8;color:#2C6B44;border-radius:8px;padding:9px 12px;font-size:12.5px;line-height:1.6;margin-bottom:4px}
+  /* ---------- 调用账号策略 ---------- */
+  .pool-panel{border:1px solid var(--border);background:#FBFBF8;border-radius:10px;padding:11px 12px;margin-bottom:14px}
+  .pool-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+  .pool-title{font-size:12.5px;font-weight:500}
+  .pool-modes{display:flex;gap:6px 16px;flex-wrap:wrap;margin-bottom:9px}
+  .pool-modes label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12.5px;color:var(--text);cursor:pointer}
+  .pool-modes input[type=radio]{width:auto;margin:0;accent-color:var(--blue)}
+  .pool-pick{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .pool-pick select{flex:1 1 280px;min-width:0;padding:6px 8px;font-size:12.5px}
+  .pool-pick button{flex:none;white-space:nowrap}
+  .pool-hint{font-size:11.5px;color:var(--muted);line-height:1.7;margin-top:7px}
+  .pool-hint b{font-weight:500;color:var(--text)}
   /* ---------- 自动签到 ---------- */
   .auto-checkin{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid var(--border);background:#FBFBF8;border-radius:8px;padding:9px 11px}
   .auto-checkin label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12.5px;color:var(--text)}
@@ -286,11 +298,27 @@
 
     <div class="card">
       <h2>账号 <span class="muted" style="font-weight:400;font-size:12px" id="accSummary"></span></h2>
+      <div class="pool-panel" id="poolPanel">
+        <div class="pool-head">
+          <span class="pool-title">调用账号策略</span>
+          <span id="poolState" class="badge b-unk">加载中…</span>
+        </div>
+        <div class="pool-modes" role="radiogroup" aria-label="调用账号策略">
+          <label><input type="radio" name="poolMode" value="pool" checked /> 同站点号池轮询（默认）</label>
+          <label><input type="radio" name="poolMode" value="prefer" /> 优先消耗所选账号</label>
+          <label><input type="radio" name="poolMode" value="single" /> 仅使用所选账号</label>
+        </div>
+        <div class="pool-pick">
+          <select id="poolAccount" aria-label="指定账号"><option value="">加载账号中…</option></select>
+          <button class="primary" id="btnPoolApply">应用策略</button>
+        </div>
+        <div class="pool-hint" id="poolHint">默认同站点多账号自动轮换；需要专门消耗某个账号积分时，选择「优先消耗」或「仅使用」并指定账号。</div>
+      </div>
       <table>
         <thead><tr><th style="width:23%">名称</th><th style="width:8%">状态</th><th style="width:14%">积分</th><th style="width:13%">到期时间</th><th style="width:11%">最后成功</th><th>操作</th></tr></thead>
         <tbody id="accBody"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
       </table>
-      <div class="hint" style="margin-top:12px">调用方可用请求头 <span class="mono">X-Account: &lt;名称&gt;</span> 指定账号，缺省使用当前账号。<br>「积分」列读作 <span class="mono">剩余 / 本周期总量</span>，两者之差即已用；鼠标悬停可看已用数值与分组明细。</div>
+      <div class="hint" style="margin-top:12px">调用方仍可用请求头 <span class="mono">X-Account: &lt;账号名或 id&gt;</span> 对单个请求临时指定账号（优先级最高）；未指定时按上方「调用账号策略」自动选择。「当前」账号只用于控制台模型目录跟随该账号站点。<br>「积分」列读作 <span class="mono">剩余 / 本周期总量</span>，两者之差即已用；鼠标悬停可看已用数值与分组明细。</div>
     </div>
 
     <div class="card" id="expiryCard" style="display:none">
@@ -579,6 +607,97 @@ function toggleExpiryGroup(id, btn) {
   }
 }
 
+/* ---------- 调用账号策略：同站点号池 / 优先消耗所选 / 仅使用所选 ---------- */
+let poolDirty = false;
+let poolAccountOptionsKey = '';
+let poolCtx = null;
+
+function selectedPoolMode() {
+  return document.querySelector('input[name="poolMode"]:checked')?.value || 'pool';
+}
+
+function renderPoolPanel(st, accounts) {
+  poolCtx = { st, accounts };
+  const pool = st?.pool || {};
+  const enabled = pool.enabled !== false && st?.config?.accountPool !== false;
+  const mode = ['pool', 'prefer', 'single'].includes(pool.mode) ? pool.mode : 'pool';
+  const sel = $('poolAccount');
+
+  // 只有账号出现/删除/改名/状态变化才重建下拉，避免 5s 轮询把正在展开的下拉关掉
+  const optionsKey = accounts.map((a) => `${a.id}:${a.label}:${a.site || 'cn'}:${a.status}`).join('|');
+  if (optionsKey !== poolAccountOptionsKey) {
+    poolAccountOptionsKey = optionsKey;
+    sel.innerHTML = '<option value="">请选择账号…</option>' + accounts.map((a) => {
+      const site = a.site === 'intl' ? '国际版' : '国内版';
+      const expired = a.status === 'expired' ? '（已过期）' : '';
+      return `<option value="${esc(a.id)}">${esc(site)} · ${esc(a.label)}${expired}</option>`;
+    }).join('');
+  }
+  if (!poolDirty && document.activeElement !== sel) {
+    const wanted = pool.accountId || '';
+    sel.value = accounts.some((a) => a.id === wanted) ? wanted : '';
+  }
+
+  if (!poolDirty) {
+    for (const r of document.querySelectorAll('input[name="poolMode"]')) r.checked = r.value === mode;
+  }
+  const curMode = poolDirty ? selectedPoolMode() : mode;
+  sel.disabled = !enabled || curMode === 'pool' || !accounts.length;
+  for (const r of document.querySelectorAll('input[name="poolMode"]')) r.disabled = !enabled || !accounts.length;
+  $('btnPoolApply').disabled = !enabled || !accounts.length || (curMode !== 'pool' && !sel.value);
+
+  const badge = $('poolState');
+  let text = '';
+  let cls = 'badge ';
+  if (!enabled) { text = '已关闭（ACCOUNT_POOL=0）'; cls += 'b-unk'; }
+  else if (pool.missing && mode !== 'pool') { text = '所选账号已删除，已回落号池'; cls += 'b-exp'; }
+  else if (mode === 'pool') { text = '同站点号池轮询'; cls += 'b-ok'; }
+  else if (mode === 'prefer') { text = `优先消耗：${pool.accountLabel || '—'}（${pool.accountSite === 'intl' ? '国际版' : '国内版'}）`; cls += 'b-soon'; }
+  else { text = `仅使用：${pool.accountLabel || '—'}（${pool.accountSite === 'intl' ? '国际版' : '国内版'}）`; cls += 'b-ok'; }
+  badge.textContent = text;
+  badge.className = cls;
+
+  const hint = $('poolHint');
+  if (!enabled) {
+    hint.innerHTML = '当前由 <span class="mono">ACCOUNT_POOL=0</span> 关闭了账号池与单账号策略；请求只使用当前账号或 <span class="mono">X-Account</span>。修改 .env 并重启后生效。';
+  } else if (curMode === 'prefer') {
+    hint.innerHTML = '<b>优先消耗</b>：所选账号所属站点每次优先尝试该账号；该账号额度耗尽/受限或失败时，自动回落到同站点其它账号。其它站点仍按号池轮询。';
+  } else if (curMode === 'single') {
+    hint.innerHTML = '<b>仅使用</b>：所选账号所属站点只调用这个账号，不轮换、失败也不切号（适合专注消耗它的积分）。其它站点仍按号池轮询。';
+  } else {
+    hint.innerHTML = '<b>号池轮询（默认）</b>：同一站点的多个账号按请求自动轮流使用，额度不足/限流失败时自动切换下一账号。需要专门消耗某个账号积分时，切换到「优先消耗」或「仅使用」并选账号。';
+  }
+  hint.innerHTML += '<br>请求头 <span class="mono">X-Account</span> 仍可对单个请求临时指定账号，优先级最高；策略切换后立即生效，只影响之后的新请求。';
+}
+
+async function applyPoolSettings() {
+  const btn = $('btnPoolApply');
+  const mode = selectedPoolMode();
+  const accountId = mode === 'pool' ? null : $('poolAccount').value;
+  if (mode !== 'pool' && !accountId) return toast('请先选择要指定的账号', true);
+  btn.disabled = true;
+  try {
+    const r = await api('/api/pool', { method: 'POST', body: JSON.stringify({ mode, accountId }) });
+    poolDirty = false;
+    const p = r.pool || {};
+    toast(p.mode === 'pool'
+      ? '已切回同站点号池轮询'
+      : (p.mode === 'single' ? `已切换：仅使用「${p.accountLabel}」` : `已切换：优先消耗「${p.accountLabel}」`));
+    await render();
+  } catch (e) {
+    btn.disabled = false;
+    toast(`切换失败：${e.message}`, true);
+  }
+}
+
+document.addEventListener('change', (e) => {
+  if (e.target.matches('input[name="poolMode"]') || e.target.id === 'poolAccount') {
+    poolDirty = true;
+    if (poolCtx) renderPoolPanel(poolCtx.st, poolCtx.accounts);
+  }
+});
+$('btnPoolApply').onclick = applyPoolSettings;
+
 async function render() {
   const st = await api('/api/status');
   statusCache = st;
@@ -633,6 +752,7 @@ async function render() {
 
   const data = await api('/api/accounts');
   const accounts = data.accounts || [];
+  renderPoolPanel(st, accounts);
 
   // 积分余额走独立接口（服务端有 60s 缓存），失败不影响账号表其余部分
   const creditMap = {};
@@ -689,15 +809,19 @@ async function render() {
 
     const siteBadge = (a.site && a.site !== 'cn')
       ? ` <span class="badge b-unk" style="margin-left:6px" title="国际版 workbuddy.ai">国际版</span>` : '';
+    const pinMode = st.pool?.enabled && (st.pool.mode === 'prefer' || st.pool.mode === 'single') && st.pool.accountId === a.id ? st.pool.mode : '';
+    const pinBadge = pinMode
+      ? ` <span class="badge ${pinMode === 'single' ? 'b-ok' : 'b-soon'}" style="margin-left:6px" title="${pinMode === 'single' ? '仅使用该账号：只消耗它的积分' : '优先消耗该账号：失败/用完后回落同站点号池'}">${pinMode === 'single' ? '仅用' : '优先'}</span>`
+      : '';
     return `<tr class="${a.current ? 'cur' : ''}">
-      <td><div>${esc(a.label)}${a.current ? ' <span class="badge b-ok" style="margin-left:6px">当前</span>' : ''}${siteBadge}</div>
+      <td><div>${esc(a.label)}${a.current ? ' <span class="badge b-ok" style="margin-left:6px">当前</span>' : ''}${siteBadge}${pinBadge}</div>
           <div class="mono muted">${esc(a.uid || '—')} · 尾号 ${esc(a.tokenTail)}${a.hasRefreshToken ? ' · 可续期' : ''}</div></td>
       <td>${badge}</td>
       <td class="nowrap">${creditCell}</td>
       <td class="nowrap">${a.status === 'expired' && !a.expiresAt ? '已过期' : fmtLeft(a.expiresAt)}<div class="muted" style="font-size:11.5px">${a.expiresAt ? fmtTime(a.expiresAt) : ' '}</div></td>
       <td class="nowrap">${fmtTime(a.lastOkAt)}</td>
       <td><div class="actions">
-        <button data-act="activate" data-id="${a.id}" ${a.current ? 'disabled' : ''}>切换</button>
+        <button data-act="activate" data-id="${a.id}" ${a.current ? 'disabled' : ''} title="设为当前账号：控制台模型目录跟随该账号站点；实际调用账号由上方「调用账号策略」控制">设为当前</button>
         <button data-act="verify" data-id="${a.id}">探活</button>
         <button data-act="refresh" data-id="${a.id}" ${a.hasRefreshToken ? '' : 'disabled'} title="用 refreshToken 立刻换一次 accessToken。平时到期会自动续期，这里只是手动催一次">立即续期</button>
         <button data-act="fill" data-id="${a.id}" title="整体替换该账号的 accessToken / refreshToken（PATCH 覆盖，不会新增账号）。更新后同样享受自动续期">替换凭据</button>
@@ -726,9 +850,9 @@ document.addEventListener('click', async (e) => {
       // 若模型弹窗正开着就同步重载，让用户立刻看到新账号可用模型。
       if (modalKind() === 'models') {
         await openModels();
-        toast('已切换账号，模型列表已更新');
+        toast('已设为当前账号，模型列表已更新');
       } else {
-        toast('已切换账号');
+        toast('已设为当前账号');
       }
     }
     if (act === 'verify') {

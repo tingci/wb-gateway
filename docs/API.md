@@ -476,10 +476,14 @@ POST /api/catalog/refresh
 **账号池（自动轮询与故障切换）**：同一站点有多个账号时，请求不再要求人工切换/传 `X-Account`：
 
 - 默认 `ACCOUNT_POOL=1`：在同站点账号间轮询，优先跳过 `expired`、冷却中或余额缓存显示已用尽的账号；某账号因鉴权失效、额度不足、限流或未开通该模型失败时，自动换同站点下一账号重试（默认冷却 `POOL_COOLDOWN_SEC=60` 秒）。
-- `X-Account` 显式指定时只使用该账号，不轮询、不切换（人工覆盖永远优先）。
-- `ACCOUNT_POOL=0` 关闭：退回旧行为，只使用 `X-Account` 或当前账号。
+- **控制台调用策略（热生效）**：在控制台「账号」卡片顶部选择「同站点号池轮询 / 优先消耗所选账号 / 仅使用所选账号」并指定账号，或调用 `GET/POST /api/pool`（见 8.3）。策略存 `data/pool.json`，只作用于所选账号所属站点，其它站点仍按号池轮询；切换只影响之后的新请求。
+  - `pool`：同站点号池轮询（默认）。
+  - `prefer`：所选账号所属站点每次优先尝试它；额度耗尽/受限或失败时自动回落到同站点其它账号。
+  - `single`：所选账号所属站点只调用它，不轮换、失败不切号（适合专注消耗该账号积分）。
+- `X-Account` 显式指定时只使用该账号，不轮询、不切换（人工覆盖永远优先于控制台策略）。
+- `ACCOUNT_POOL=0` 关闭：退回旧行为，只使用 `X-Account` 或当前账号，控制台策略停用。
 - 视频任务会记住提交时的账号（`taskId → account`），后续不带 `X-Account` 轮询仍回到同一账号。
-- `/api/status` 的 `pool` 字段给出轮询游标、冷却账号等运行状态；日志会打印 `账号池[站点] 选用「账号」...` 与切换记录。
+- `/api/status` 的 `pool` 字段给出当前策略、指定账号、轮询游标、冷却账号等运行状态；日志会打印 `账号池[站点] 选用「账号」...`、策略切换与失败切换记录。
 
 ---
 
@@ -847,6 +851,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
   "catalog": { "source": "upstream", "sourceLabel": "上游 /v3/config", "models": 60, "fetchedAt": 1794046970000, "ageSec": 42 },
   "keyProtected": true,
   "accounts": { "total": 1, "expired": 0, "current": { "id": "acc_xxx", "label": "主账号" } },
+  "pool": { "enabled": true, "mode": "pool", "accountId": null, "accountLabel": "", "accountSite": "", "missing": false, "effectiveMode": "pool", "cursors": {}, "cooling": [] },
   "expiredAccounts": [],
   "stats": {
     "requests": 12, "ok": 11, "failed": 1, "authExpired": 0, "credits": 96.5, "lastRequestAt": 1794046960000,
@@ -875,6 +880,20 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | POST | `/api/accounts/{id}/refresh` | 强制续期 |
 
 新增账号后会立即探活，但**探活失败不阻断保存**（token 可能是新的、上游暂时不可达），失败原因放在响应 `warning` 里。
+
+**调用账号策略**（同站点号池 / 指定账号优先或独占；写入 `data/pool.json`，热生效，无需重启）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/pool` | 读取当前策略与运行状态 `{ pool: {...} }`（与 `/api/status` 的 `pool` 字段相同） |
+| POST | `/api/pool` | 设置策略；请求体 `{ mode: "pool"｜"prefer"｜"single", accountId?: "<账号id或名称>" }`，返回 `{ ok:true, pool:{...} }` |
+
+- `mode=pool`：同站点号池轮询（默认），`accountId` 忽略并清空。
+- `mode=prefer`：「优先消耗」所选账号；它所属站点每次优先尝试该账号，额度耗尽/受限或失败时自动回落到同站点其它账号。
+- `mode=single`：「仅使用」所选账号；它所属站点只用该账号，不轮换、失败不切号。
+- 策略只作用于所选账号所属站点，其它站点仍按号池轮询；`X-Account` 请求头优先级最高。
+- 错误：模式非法 / 未选账号 `400`；账号不存在 `404`；`ACCOUNT_POOL=0` 时 `400`。
+- `pool` 状态字段含 `enabled`、`mode`、`accountId`、`accountLabel`、`accountSite`、`missing`（所选账号已被删除，自动回落号池）、`effectiveMode`、`cursors`、`cooling`。
 
 ### 8.4 积分
 
@@ -1109,6 +1128,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | POST | `/api/catalog/refresh` | 刷新模型目录 |
 | GET | `/api/api-config` | API 接入信息（`?reveal=1` 显示明文密钥） |
 | GET | `/api/mcp-config` | MCP 配置 |
+| GET/POST | `/api/pool` | 查看 / 切换调用账号策略（号池轮询 / 优先消耗 / 仅使用指定账号） |
 | GET/POST | `/api/accounts` | 列出 / 新增账号 |
 | PATCH/DELETE | `/api/accounts/{id}` | 更新 / 删除账号 |
 | POST | `/api/accounts/{id}/activate` | 切换当前账号 |
