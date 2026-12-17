@@ -2,6 +2,8 @@
 
 > 适用版本 **2.6.0**。本文档以 `server.mjs` 的实现为准，端点、字段、状态码均可在代码中逐条核对。
 > 与本文件冲突时，**以代码为准**；发现文档滞后请同步修改 `docs/API.md`。
+>
+> 相关文档：安装与快速上手见 [../README.md](../README.md)；内部实现见 [ARCHITECTURE.md](ARCHITECTURE.md)；部署运维与排障见 [OPERATIONS.md](OPERATIONS.md)。
 
 wb-gateway 把 WorkBuddy 客户端的三条能力（图像 / 视频 / 文本）包装成单进程网关，同时提供：
 
@@ -302,7 +304,7 @@ Content-Type: application/json
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `model` | string | 可用档位别名 `fast-model` / `balanced-model` / `deep-model` / `auto`（上游动态解析，以响应 `model` 字段为准），也可填不带渠道后缀的具体 id。**网关原样透传，上游按 id 查固定路由表，不做随机分配渠道**；带 `-volc` / `-lkeap` / `-taiji` / `-taco` 后缀的历史渠道 id 多数已失效（实测见 README 8.1），不建议用 |
+| `model` | string | 可用档位别名 `fast-model` / `balanced-model` / `deep-model` / `auto`（上游动态解析，以响应 `model` 字段为准），也可填不带渠道后缀的具体 id。**网关原样透传，上游按 id 查固定路由表，不做随机分配渠道**；带 `-volc` / `-lkeap` / `-taiji` / `-taco` 后缀的历史渠道 id 多数已失效（实测见 [ARCHITECTURE.md 6.3](ARCHITECTURE.md)），不建议用 |
 | `messages` | array | OpenAI 格式。角色只允许 `system` / `user` / `assistant` / `tool`（`developer` 会被自动降级，见 4.2） |
 | `stream` | bool | `true` 时原样转发上游 SSE；缺省或 `false` 时网关拼装后一次性返回 |
 | 其余字段 | — | 透传（`temperature`、`max_tokens`、`tools` 等） |
