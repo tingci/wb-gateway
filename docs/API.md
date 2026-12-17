@@ -1,6 +1,6 @@
 # wb-gateway API 说明
 
-> 适用版本 **2.6.0**。本文档以 `server.mjs` 的实现为准，端点、字段、状态码均可在代码中逐条核对。
+> 适用版本 **2.7.0**。本文档以 `server.mjs` 的实现为准，端点、字段、状态码均可在代码中逐条核对。
 > 与本文件冲突时，**以代码为准**；发现文档滞后请同步修改 `docs/API.md`。
 >
 > 相关文档：安装与快速上手见 [../README.md](../README.md)；内部实现见 [ARCHITECTURE.md](ARCHITECTURE.md)；部署运维与排障见 [OPERATIONS.md](OPERATIONS.md)。
@@ -475,17 +475,18 @@ POST /api/catalog/refresh
 - **不带前缀的旧模型 id 继续兼容**：优先当前账号站点，当前站点目录没有该模型时自动落到有该模型的站点；`X-Account` 优先级最高。
 - 白名单 `ALLOWED_MODELS` 两种写法都认（带前缀的完整 id 或裸模型 id）。
 
-**账号池（自动轮询与故障切换）**：同一站点有多个账号时，请求不再要求人工切换/传 `X-Account`：
+**账号池（粘性复用与故障切换）**：同一站点有多个账号时，请求不再要求人工切换/传 `X-Account`：
 
-- 默认 `ACCOUNT_POOL=1`：在同站点账号间轮询，优先跳过 `expired`、冷却中或余额缓存显示已用尽的账号；某账号因鉴权失效、额度不足、限流或未开通该模型失败时，自动换同站点下一账号重试（默认冷却 `POOL_COOLDOWN_SEC=60` 秒）。
-- **控制台调用策略（热生效）**：在控制台「账号」卡片顶部选择「同站点号池轮询 / 优先消耗所选账号 / 仅使用所选账号」并指定账号，或调用 `GET/POST /api/pool`（见 8.3）。策略存 `data/pool.json`，只作用于所选账号所属站点，其它站点仍按号池轮询；切换只影响之后的新请求。
-  - `pool`：同站点号池轮询（默认）。
+- 默认 `ACCOUNT_POOL=1`：每个站点自动选定一个账号后持续复用，优先跳过 `expired`、冷却中或余额缓存显示已用尽的账号；某账号因鉴权失效、额度不足、限流或未开通该模型失败时，才切换到同站点下一账号（默认冷却 `POOL_COOLDOWN_SEC=60` 秒）并继续粘住。逐请求轮询会造成上游 prompt cache 失效，已不再提供。
+- **控制台调用策略（热生效）**：在控制台「账号」卡片顶部选择「粘性账号 / 优先消耗所选账号 / 仅使用所选账号」，或调用 `GET/POST /api/pool`（见 8.3）。策略存 `data/pool.json`，切换只影响之后的新请求。
+  - `sticky`（默认）：每个站点自动选定一个账号后持续复用，不做逐请求轮询；仅在该账号额度耗尽/受限、被冷却或调用失败时才切换到下一个并继续粘住。粘住的账号按站点写入 `data/pool.json` 的 `sticky` 字段，重启进程仍保持，适合长会话需要稳定命中上游 prompt cache 的场景。同一请求内的失败重试与下一请求选中的账号相同。
   - `prefer`：所选账号所属站点每次优先尝试它；额度耗尽/受限或失败时自动回落到同站点其它账号。
   - `single`：所选账号所属站点只调用它，不轮换、失败不切号（适合专注消耗该账号积分）。
+  - `prefer` / `single` 需要 `accountId`；`sticky` 不需要（传也会被忽略）。旧值 `pool` 作为兼容别名静默迁移到 `sticky`。
 - `X-Account` 显式指定时只使用该账号，不轮询、不切换（人工覆盖永远优先于控制台策略）。
 - `ACCOUNT_POOL=0` 关闭：退回旧行为，只使用 `X-Account` 或当前账号，控制台策略停用。
 - 视频任务会记住提交时的账号（`taskId → account`），后续不带 `X-Account` 轮询仍回到同一账号。
-- `/api/status` 的 `pool` 字段给出当前策略、指定账号、轮询游标、冷却账号等运行状态；日志会打印 `账号池[站点] 选用「账号」...`、策略切换与失败切换记录。
+- `/api/status` 的 `pool` 字段给出当前策略、指定账号、粘性账号（`stickyAccounts`）、轮询游标、冷却账号等运行状态；日志会打印 `账号池[站点]（粘性账号） 选用「账号」...`、策略切换与失败切换记录。
 
 ---
 
@@ -824,7 +825,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
-| GET | `/healthz` | 否 | `{ "ok":true, "provider":"workbuddy", "version":"2.6.0", "uptimeSec":123 }` |
+| GET | `/healthz` | 否 | `{ "ok":true, "provider":"workbuddy", "version":"2.7.0", "uptimeSec":123 }` |
 | POST | `/api/login` | 否 | 请求体 `{ "key": "<GATEWAY_API_KEY>" }`；成功下发 `wbimg_session` Cookie |
 | POST | `/api/logout` | 否 | 清 Cookie |
 
@@ -843,7 +844,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 ```json
 {
   "ok": true,
-  "version": "2.6.0",
+  "version": "2.7.0",
   "provider": "workbuddy",
   "model": "hunyuan-image-v3.0",
   "uptimeSec": 1284,
@@ -853,7 +854,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
   "catalog": { "source": "upstream", "sourceLabel": "上游 /v3/config", "models": 60, "fetchedAt": 1794046970000, "ageSec": 42 },
   "keyProtected": true,
   "accounts": { "total": 1, "expired": 0, "current": { "id": "acc_xxx", "label": "主账号" } },
-  "pool": { "enabled": true, "mode": "pool", "accountId": null, "accountLabel": "", "accountSite": "", "missing": false, "effectiveMode": "pool", "cursors": {}, "cooling": [] },
+  "pool": { "enabled": true, "mode": "sticky", "accountId": null, "accountLabel": "", "accountSite": "", "missing": false, "effectiveMode": "sticky", "stickyAccounts": { "cn": { "id": "…", "label": "…", "site": "cn" } }, "cursors": {}, "cooling": [] },
   "expiredAccounts": [],
   "stats": {
     "requests": 12, "ok": 11, "failed": 1, "authExpired": 0, "credits": 96.5, "lastRequestAt": 1794046960000,
@@ -877,25 +878,25 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | POST | `/api/accounts` | 新增；请求体 `{ accessToken, refreshToken?, label?, uid?, domain?, type?, enterpriseId?, site?, baseUrl?, platform? }`，成功 `201`。`site` 取 `cn`/`intl`，给出时按站点表自动补 `baseUrl`/`platform` |
 | PATCH | `/api/accounts/{id}` | 局部更新，未提供的字段沿用旧值 |
 | DELETE | `/api/accounts/{id}` | 删除 |
-| POST | `/api/accounts/{id}/activate` | 切换为"当前"账号 |
+| POST | `/api/accounts/{id}/activate` | 切换当前账号（默认调用账号，模型目录也跟随它的站点；sticky 策略下若该站点已有粘性账号，下次请求仍按策略选号） |
 | POST | `/api/accounts/{id}/verify` | 探活；成功 `{ ok:true, accounts: N }`，失效 `401`，上游异常 `502` |
 | POST | `/api/accounts/{id}/refresh` | 强制续期 |
 
 新增账号后会立即探活，但**探活失败不阻断保存**（token 可能是新的、上游暂时不可达），失败原因放在响应 `warning` 里。
 
-**调用账号策略**（同站点号池 / 指定账号优先或独占；写入 `data/pool.json`，热生效，无需重启）：
+**调用账号策略**（粘性账号 / 指定账号优先或独占；写入 `data/pool.json`，热生效，无需重启）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/pool` | 读取当前策略与运行状态 `{ pool: {...} }`（与 `/api/status` 的 `pool` 字段相同） |
-| POST | `/api/pool` | 设置策略；请求体 `{ mode: "pool"｜"prefer"｜"single", accountId?: "<账号id或名称>" }`，返回 `{ ok:true, pool:{...} }` |
+| POST | `/api/pool` | 设置策略；请求体 `{ mode: "sticky"｜"prefer"｜"single", accountId?: "<账号id或名称>" }`，返回 `{ ok:true, pool:{...} }` |
 
-- `mode=pool`：同站点号池轮询（默认），`accountId` 忽略并清空。
+- `mode=sticky`（默认）：粘性账号；每站点自动选定一个账号持续复用，仅失败/受限/额度耗尽时切到下一个并继续粘住，粘住结果写入 `data/pool.json` 的 `sticky` 字段，重启保持；`accountId` 忽略并清空。旧值 `pool` 作为兼容别名静默映射到 `sticky`。
 - `mode=prefer`：「优先消耗」所选账号；它所属站点每次优先尝试该账号，额度耗尽/受限或失败时自动回落到同站点其它账号。
 - `mode=single`：「仅使用」所选账号；它所属站点只用该账号，不轮换、失败不切号。
-- 策略只作用于所选账号所属站点，其它站点仍按号池轮询；`X-Account` 请求头优先级最高。
-- 错误：模式非法 / 未选账号 `400`；账号不存在 `404`；`ACCOUNT_POOL=0` 时 `400`。
-- `pool` 状态字段含 `enabled`、`mode`、`accountId`、`accountLabel`、`accountSite`、`missing`（所选账号已被删除，自动回落号池）、`effectiveMode`、`cursors`、`cooling`。
+- `prefer` / `single` 只作用于所选账号所属站点，其它站点仍用粘性账号；`sticky` 作用于所有站点；`X-Account` 请求头优先级最高。
+- 错误：模式非法 / `prefer`｜`single` 未选账号 `400`；账号不存在 `404`；`ACCOUNT_POOL=0` 时 `400`。
+- `pool` 状态字段含 `enabled`、`mode`、`accountId`、`accountLabel`、`accountSite`、`missing`（`prefer`｜`single` 所选账号已被删除，自动回落号池）、`effectiveMode`、`stickyAccounts`（各站点当前粘住的账号）、`cursors`、`cooling`。
 
 ### 8.4 积分
 
@@ -1130,7 +1131,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | POST | `/api/catalog/refresh` | 刷新模型目录 |
 | GET | `/api/api-config` | API 接入信息（`?reveal=1` 显示明文密钥） |
 | GET | `/api/mcp-config` | MCP 配置 |
-| GET/POST | `/api/pool` | 查看 / 切换调用账号策略（号池轮询 / 优先消耗 / 仅使用指定账号） |
+| GET/POST | `/api/pool` | 查看 / 切换调用账号策略（粘性账号 / 优先消耗 / 仅使用指定账号） |
 | GET/POST | `/api/accounts` | 列出 / 新增账号 |
 | PATCH/DELETE | `/api/accounts/{id}` | 更新 / 删除账号 |
 | POST | `/api/accounts/{id}/activate` | 切换当前账号 |

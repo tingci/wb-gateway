@@ -119,7 +119,7 @@ const CONFIG = {
   creditsExpiryDays: Number(env.CREDITS_EXPIRY_DAYS ?? 3),
   creditsExpiryTtlSec: Number(env.CREDITS_EXPIRY_TTL_SEC ?? 300),
   creditsExpiryCheckMin: Number(env.CREDITS_EXPIRY_CHECK_MIN ?? 120),
-  // 账号池：同站点多账号自动轮询与失败切换（ACCOUNT_POOL=0 关闭，退回只按当前账号 / X-Account）
+  // 账号池：同站点多账号粘性复用与失败切换（ACCOUNT_POOL=0 关闭，退回只按当前账号 / X-Account）
   accountPool: env.ACCOUNT_POOL !== '0' && env.ACCOUNT_POOL !== 'false',
   poolCooldownSec: Math.max(5, Number(env.POOL_COOLDOWN_SEC || 60) || 60),
   // 自动签到：运行时设置存 data/auto-checkin.json（控制台可改），
@@ -152,7 +152,7 @@ const CONFIG = {
   // 日志落盘：进程被宿主强杀时，stdout 会一起消失，只有文件能留下现场
   logDir: resolveUserPath(env.LOG_DIR || 'logs'),
   logKeepDays: Math.max(0, Number(env.LOG_KEEP_DAYS ?? 7) || 0),
-  version: '2.6.0',
+  version: '2.7.0',
 };
 
 // 站点表一次构建，供登录 / 鉴权 / 控制台共用；默认内置 cn + intl，可被 WB_SITES_JSON 覆盖。
@@ -218,7 +218,7 @@ const credits = new CreditsService({
   ttlMs: CONFIG.creditsTtlSec * 1000,
   expiryTtlMs: CONFIG.creditsExpiryTtlSec * 1000,
 });
-/** 账号池：同站点多账号自动轮询 + 失败切换；控制台策略存 data/pool.json（热生效） */
+/** 账号池：同站点多账号粘性复用 + 失败切换；控制台策略存 data/pool.json（热生效） */
 const pool = new AccountPool({
   store,
   credits,
@@ -226,7 +226,23 @@ const pool = new AccountPool({
   enabled: CONFIG.accountPool,
   cooldownMs: CONFIG.poolCooldownSec * 1000,
   file: join(CONFIG.dataDir, 'pool.json'),
+  // 「当前账号」跟随实际调用账号：sticky 选中/切换时同步，让界面徽章与模型目录站点一致。
+  // PRODUCT_CATALOG 在下方构造，用可变持有者延迟绑定；请求到来时它必然已就绪。
+  syncCurrent: (account) => {
+    try {
+      store.activate(account.id);
+      logger.info(`当前账号已跟随调用账号切换为「${account.label}」`);
+      if (catalogRef.current) {
+        catalogRef.current.refresh({ force: true }).catch((e) => {
+          logger.warn(`跟随账号刷新模型目录失败：${e.message}`);
+        });
+      }
+    } catch (e) {
+      logger.warn(`同步当前账号失败：${e.message}`);
+    }
+  },
 });
+const catalogRef = { current: null }; // 延迟绑定 PRODUCT_CATALOG（构造顺序所致）
 
 /**
  * 自动签到：按用户设定的每日时间为所有账号领取签到积分。
@@ -579,6 +595,7 @@ const PRODUCT_CATALOG = new ProductCatalog({
   ua: CONFIG.catalogUa,
   timeoutMs: Math.min(Number(CONFIG.timeoutMs || 15_000), 30_000),
 });
+catalogRef.current = PRODUCT_CATALOG;
 
 // 视频默认模型：env 优先 → 目录里的 defaultVideoModel → 兜底
 if (!CONFIG.defaultVideoModel) CONFIG.defaultVideoModel = PRODUCT_CATALOG.get().defaultVideoModel || 'kling-video-v3';
@@ -976,7 +993,7 @@ function buildApiConfig({ reveal = false } = {}) {
     notes: [
       'base_url 要带 <span class="mono">/v1</span>：OpenAI SDK 会在后面自己拼 <span class="mono">/images/generations</span>、<span class="mono">/chat/completions</span>。',
       '密钥就是登录本控制台时输入的 <span class="mono">GATEWAY_API_KEY</span>；<span class="mono">.env</span> 留空时不做校验，等于任何人可调。',
-      '多账号可用请求头 <span class="mono">X-Account</span> 指定；缺省按控制台「调用账号策略」（号池轮询 / 优先消耗 / 仅使用指定账号）自动选择，中文名要百分号编码。',
+      '多账号可用请求头 <span class="mono">X-Account</span> 指定；缺省按控制台「调用账号策略」（粘性账号 / 优先消耗 / 仅使用指定账号）自动选择，中文名要百分号编码。',
       '文本上游只支持流式，所以网关永远发 <span class="mono">stream:true</span>；你要非流式时它会把 chunk 拼好给你。',
       '视频默认等到成片（封顶 ' + Math.round(CONFIG.videoTimeoutMs / 60000) + ' 分钟），超时返回 504 但任务不会丢，用 <span class="mono">GET /v1/videos/{id}</span> 继续查。',
     ],
@@ -1081,7 +1098,9 @@ function resolveModelRequest(req, rawModel) {
 function logPoolPick(route, account) {
   if (!route || route.explicit) return;
   if (!route.pooled && !route.pinMode) return;
-  const pin = route.pinMode === 'single' ? '仅用指定账号' : route.pinMode === 'prefer' ? '优先消耗指定账号' : '';
+  const pin = route.pinMode === 'single' ? '仅用指定账号'
+    : route.pinMode === 'prefer' ? '优先消耗指定账号'
+      : route.pinMode === 'sticky' ? '粘性账号' : '';
   logger.info(`账号池[${route.siteId}]${pin ? `（${pin}）` : ''} 选用「${account.label}」处理 ${route.rawModel}（候选 ${route.accounts.length} 个）`);
 }
 
@@ -3019,9 +3038,23 @@ server.listen(CONFIG.port, CONFIG.host, () => {
     const expired = accounts.filter((a) => a.status === 'expired');
     if (expired.length) logger.warn(`${expired.length} 个账号已过期，请在控制台重新登录`);
     const ps = pool.status();
-    if (ps.enabled && ps.effectiveMode !== 'pool') {
+    if (ps.enabled && ps.effectiveMode === 'sticky') {
+      const stuck = Object.values(ps.stickyAccounts || {}).map((a) => `「${a.label}」(${a.site})`).join('、');
+      logger.info(`账号池策略：粘性账号（每站点固定账号，失败才切换）${stuck ? ` 当前：${stuck}` : ' 等待首次请求选定'}`);
+      // 「当前账号」跟随实际调用账号：启动时若与粘性账号不一致就对齐，
+      // 避免界面显示「当前」与实际调用/模型目录站点分裂（默认站点优先）。
+      const preferred = ps.stickyAccounts?.[PRODUCT_CATALOG.getSiteId()] || Object.values(ps.stickyAccounts || {})[0];
+      if (preferred && !accounts.find((a) => a.current && a.id === preferred.id)) {
+        try {
+          store.activate(preferred.id);
+          logger.info(`当前账号已对齐粘性账号「${preferred.label}」`);
+        } catch (e) {
+          logger.warn(`对齐当前账号失败：${e.message}`);
+        }
+      }
+    } else if (ps.enabled && ps.effectiveMode !== 'pool') {
       const modeText = ps.effectiveMode === 'single' ? '仅使用指定账号' : '优先消耗指定账号';
-      logger.info(`账号池策略：${modeText}「${ps.accountLabel}」（站点 ${ps.accountSite}），其它站点仍按号池轮询`);
+      logger.info(`账号池策略：${modeText}「${ps.accountLabel}」（站点 ${ps.accountSite}），其它站点仍用粘性账号`);
     }
   } else if (CONFIG.provider === 'workbuddy') {
     logger.warn('还没有任何账号，请打开控制台导入登录态');

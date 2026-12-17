@@ -1,6 +1,6 @@
 {
   "name": "wb-gateway",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "type": "module",
   "license": "MIT",
   "description": "常驻媒体网关：图像 / 视频 / 文本三合一，OpenAI 兼容 API + MCP 接口 + 多账号控制台",
