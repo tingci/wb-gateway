@@ -47,15 +47,8 @@
   .meta b{font-weight:500;color:var(--text);font-family:var(--mono);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .subhead{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--muted);margin:16px 0 8px;padding-top:14px;border-top:1px solid var(--border)}
   .eps{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}
-  .ep{display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid transparent;border-radius:8px;cursor:pointer;font-size:12px;min-width:0}
-  .ep:hover{background:#F7FAFD;border-color:#DCE8F5}
-  .ep:active{background:#EFF6FC}
-  .ep-m{font-family:var(--mono);font-size:10.5px;color:var(--muted);background:#F1EFE8;border-radius:4px;padding:1px 5px;flex:none}
-  .ep-p{font-family:var(--mono);font-size:11.5px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .ep-k{font-size:10.5px;color:var(--faint);margin-left:auto;flex:none}
   @media(max-width:760px){
     .stats{grid-template-columns:repeat(2,1fr)}
-    .eps{grid-template-columns:1fr}
   }
   .mono{font-family:var(--mono);font-size:12px}
   .banner{display:none;background:var(--red-bg);border:1px solid #F0C4C4;color:var(--red);border-radius:12px;padding:12px 16px;margin-bottom:16px;font-size:13px}
@@ -195,6 +188,10 @@
   .hash-result.hit .hs-title{color:#2C6B44}
   .hash-link{cursor:pointer;border-bottom:1px dashed var(--border-strong)}
   .hash-link:hover{color:var(--blue);border-bottom-color:var(--blue)}
+  /* 临时文件上传放进弹窗时去掉卡片外框，标题由弹窗承担，只保留右上角操作按钮 */
+  .modal-body #uploadCard.in-modal{border:0;border-radius:0;padding:0;margin:0;background:transparent}
+  .modal-body #uploadCard.in-modal > h2{justify-content:flex-end}
+  .modal-body #uploadCard.in-modal .up-title{display:none}
 </style>
 </head>
 <body>
@@ -225,6 +222,7 @@
     <div class="card">
       <h2>服务状态
         <span class="actions">
+          <button id="btnUploads" title="上传临时文件获取在线地址（uguu.se，3 小时有效）">临时文件上传</button>
           <button id="btnCheckin">签到</button>
           <button id="btnModels">模型列表</button>
           <button id="btnApi">API 接入</button>
@@ -263,13 +261,12 @@
         <span><i>模型目录</i><b id="catalogSite">-</b></span>
         <span><i>监听</i><b id="listen">-</b></span>
       </div>
-
-      <div class="subhead"><span>对外端点</span><span>点击一行复制完整 URL</span></div>
-      <div class="eps" id="epList"></div>
     </div>
 
+    <!-- 临时文件上传平时隐藏在挂载点，点「临时文件上传」时移入弹窗，保留所有元素监听 -->
+    <div id="uploadMount" hidden>
     <div class="card" id="uploadCard">
-      <h2>临时文件上传
+      <h2><span class="up-title">临时文件上传</span>
         <span class="actions">
           <button id="btnUploadVerify" title="对每条在线地址发 HEAD 请求，404/410 的直接从列表剔除">校验链接</button>
           <button id="btnUploadClear" title="只清理本地已过期记录，uguu 上的文件不受影响">清理过期</button>
@@ -294,6 +291,7 @@
       <div class="subhead"><span>上传记录 <span id="uploadCount" class="muted"></span></span><span id="uploadRefreshHint">每 20 秒自动刷新</span></div>
       <div id="uploadList"><div class="muted">加载中…</div></div>
       <div class="hint" style="margin-top:12px">上传后文件对任何拿到链接的人公开，<b>不要传敏感内容</b>。相同内容（SHA-256 一致）会直接复用未过期的在线地址，不会重复请求 uguu；记录只存在网关内存里，重启即清空；uguu.se 没有删除接口，「删除」只移除本地这条记录。</div>
+    </div>
     </div>
 
     <div class="card">
@@ -478,34 +476,27 @@ const fmtCredit = (n) => {
   return i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (d ? `.${d}` : '');
 };
 
-/** 服务状态里的端点清单：显示相对路径，点击复制拼接好的完整 URL */
-function renderEndpoints(st) {
-  const base = st.listen || '';
-  const e = st.endpoints || {};
-  const rows = [
-    ['POST', e.images, '同步出图'],
-    ['POST', e.videos, '异步 · 可等'],
-    ['GET', e.videoTask, '查进度'],
-    ['POST', e.chat, '流式 / 拼装'],
-    ['GET', e.models, '?kind='],
-    ['POST', e.mcp, 'JSON-RPC'],
-    ['POST', e.uploads, '临时上传'],
-  ].filter(([, p]) => p);
-
-  $('epList').innerHTML = rows.map(([m, p, note]) => {
-    const full = base + String(p);
-    return `<div class="ep" data-copy="${esc(full)}" title="点击复制 ${esc(full)}">
-      <span class="ep-m">${m}</span><span class="ep-p">${esc(p)}</span><span class="ep-k">${esc(note)}</span>
-    </div>`;
-  }).join('');
+/** 把隐藏挂载点里的上传卡片移回原位（关闭弹窗 / 切换弹窗前调用，避免 DOM 被清空） */
+function parkUploadCard() {
+  const card = $('uploadCard');
+  const mount = $('uploadMount');
+  if (card && mount && card.parentElement && card.parentElement.id === 'modalBody') {
+    card.classList.remove('in-modal');
+    mount.appendChild(card);
+  }
 }
 
-$('epList').addEventListener('click', async (e) => {
-  const el = e.target.closest('.ep');
-  if (!el) return;
-  const url = el.dataset.copy;
-  toast((await copyText(url)) ? `已复制：${url}` : '复制失败', false);
-});
+/** 打开「临时文件上传」弹窗：把上传卡片整体移入，保留原有事件监听与定时刷新 */
+function openUploads() {
+  openModal('临时文件上传', '', { wide: true, kind: 'uploads' });
+  const card = $('uploadCard');
+  if (card) {
+    card.classList.add('in-modal');
+    $('modalBody').appendChild(card);
+  }
+  startUploads();
+  loadUploads();
+}
 
 /**
  * 积分到期提醒：顶部横幅 + 明细卡片。
@@ -731,7 +722,6 @@ async function render() {
   const catSite = st.catalog?.site;
   $('catalogSite').textContent = catSite === 'intl' ? '国际版' : (catSite === 'cn' ? '国内版' : '—');
   $('listen').textContent = st.listen;
-  renderEndpoints(st);
 
   const vBanner = $('versionBanner');
   if (UI_VERSION_KNOWN && st.version !== UI_VERSION) {
@@ -1077,6 +1067,7 @@ function connectLogs() {
 /* --------------------------- 弹窗：模型 / API / MCP --------------------------- */
 
 function openModal(title, html, opts = {}) {
+  parkUploadCard();
   $('modalTitle').textContent = title;
   $('modalBody').innerHTML = html;
   $('modal').classList.add('show');
@@ -1085,7 +1076,7 @@ function openModal(title, html, opts = {}) {
   if (box) box.classList.toggle('wide', !!opts.wide);
   $('modalBody').scrollTop = 0;
 }
-function closeModal() { $('modal').classList.remove('show'); $('modal').dataset.kind = ''; }
+function closeModal() { parkUploadCard(); $('modal').classList.remove('show'); $('modal').dataset.kind = ''; }
 function modalKind() { return $('modal').classList.contains('show') ? ($('modal').dataset.kind || '') : ''; }
 
 $('modalClose').onclick = closeModal;
@@ -1117,6 +1108,14 @@ $('modalBody').addEventListener('click', async (e) => {
     return;
   }
 
+  // 对外端点整行点击复制完整 URL
+  const epRow = e.target.closest('tr[data-copy-full]');
+  if (epRow) {
+    const url = epRow.dataset.copyFull;
+    toast((await copyText(url)) ? `已复制：${url}` : '复制失败', false);
+    return;
+  }
+
   const tr = e.target.closest('tr[data-id]');
   if (!tr) return;
   const id = tr.dataset.id;
@@ -1132,9 +1131,9 @@ async function openApiConfig(reveal = false) {
   try {
     const d = await api('/api/api-config' + (reveal ? '?reveal=1' : ''));
 
-    const epRows = (d.endpoints || []).map((x) => `<tr>
+    const epRows = (d.endpoints || []).map((x) => `<tr class="ep-row" data-copy-full="${esc(x.full)}" title="点击复制 ${esc(x.full)}">
         <td style="width:46px"><span class="ep-m">${esc(x.method)}</span></td>
-        <td class="mono" style="font-size:11.5px">${esc(x.path)}</td>
+        <td style="font-size:11.5px"><div class="mono">${esc(x.path)}</div><div class="muted" style="font-size:11px;word-break:break-all">${esc(x.full)}</div></td>
         <td class="muted" style="font-size:11.5px">${esc(x.note)}</td>
       </tr>`).join('');
 
@@ -1177,8 +1176,8 @@ async function openApiConfig(reveal = false) {
         <tr><td>多账号头</td><td class="mono" style="font-size:11.5px">${esc(d.headers.account)}</td></tr>
       </tbody></table>
 
-      <div class="section-label"><span>端点</span><span class="muted" style="font-size:11.5px">完整 URL 见服务状态</span></div>
-      <table><thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead><tbody>${epRows}</tbody></table>
+      <div class="section-label"><span>对外端点</span><span class="muted" style="font-size:11.5px">点击一行复制完整 URL</span></div>
+      <table><thead><tr><th>方法</th><th>路径 / 完整 URL</th><th>说明</th></tr></thead><tbody>${epRows}</tbody></table>
 
       ${codeBlock('snipImage', d.snippets.curlImage, 'curl · 图像')}
       ${codeBlock('snipVideo', d.snippets.curlVideo, 'curl · 视频（提交 + 查询）')}
@@ -1398,6 +1397,7 @@ async function openMcp() {
 $('btnModels').onclick = openModels;
 $('btnApi').onclick = () => openApiConfig();
 $('btnMcp').onclick = openMcp;
+$('btnUploads').onclick = openUploads;
 
 /* --------------------------- 临时文件上传（uguu.se） --------------------------- */
 

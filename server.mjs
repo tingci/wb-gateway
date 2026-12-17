@@ -976,7 +976,7 @@ function buildApiConfig({ reveal = false } = {}) {
     notes: [
       'base_url 要带 <span class="mono">/v1</span>：OpenAI SDK 会在后面自己拼 <span class="mono">/images/generations</span>、<span class="mono">/chat/completions</span>。',
       '密钥就是登录本控制台时输入的 <span class="mono">GATEWAY_API_KEY</span>；<span class="mono">.env</span> 留空时不做校验，等于任何人可调。',
-      '多账号用请求头 <span class="mono">X-Account</span> 指定，缺省用「当前」账号；中文名要百分号编码。',
+      '多账号可用请求头 <span class="mono">X-Account</span> 指定；缺省按控制台「调用账号策略」（号池轮询 / 优先消耗 / 仅使用指定账号）自动选择，中文名要百分号编码。',
       '文本上游只支持流式，所以网关永远发 <span class="mono">stream:true</span>；你要非流式时它会把 chunk 拼好给你。',
       '视频默认等到成片（封顶 ' + Math.round(CONFIG.videoTimeoutMs / 60000) + ' 分钟），超时返回 504 但任务不会丢，用 <span class="mono">GET /v1/videos/{id}</span> 继续查。',
     ],
