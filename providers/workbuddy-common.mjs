@@ -50,6 +50,11 @@ export function conversationHeaders() {
   };
 }
 
+/** 逐账号选择上游主机：国际版账号记录的是 workbuddy.ai，老账号回落到默认 base */
+export function upstreamBase(account, fallback = 'https://www.workbuddy.cn') {
+  return String(account?.baseUrl || fallback || 'https://www.workbuddy.cn').replace(/\/+$/, '');
+}
+
 export function bearerHeaders(account, { session = true, json = true } = {}) {
   if (!account?.accessToken) {
     const err = new Error('未选择账号或账号缺少 accessToken');
@@ -100,7 +105,7 @@ export function createUpstreamClient(cfg = {}) {
   async function postJson(path, body, account, { timeoutMs, signal, session = true } = {}) {
     // 逐账号路由：国际版账号（site=intl）登录时记录了 workbuddy.ai，走自己的后端；
     // 老账号没有 baseUrl，继续用构造时的默认 base，行为不变。
-    const host = String(account?.baseUrl || base).replace(/\/+$/, '');
+    const host = upstreamBase(account, base);
     const res = await fetch(`${host}${path}`, {
       method: 'POST',
       headers: bearerHeaders(account, { session }),

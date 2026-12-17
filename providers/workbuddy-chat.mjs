@@ -12,7 +12,7 @@
  * model 支持别名（fast-model / balanced-model / deep-model），由上游解析成实际模型。
  */
 
-import { bearerHeaders, createUpstreamClient } from './workbuddy-common.mjs';
+import { bearerHeaders, upstreamBase, createUpstreamClient } from './workbuddy-common.mjs';
 
 /* ---------------------- 渠道内容校验（11128）归一化 ---------------------- */
 
@@ -289,7 +289,10 @@ export function createWorkbuddyChatProvider(cfg = {}) {
 
     let res;
     try {
-      res = await fetch(`${client.base}${path}`, {
+      // 与图像/视频通道一致：文本也必须按账号所属站点选上游主机。
+      // 否则国际版账号的 token 会被发到国内站，APISIX 返回 HTML 401 Authorization Required。
+      const host = upstreamBase(account, client.base);
+      res = await fetch(`${host}${path}`, {
         method: 'POST',
         headers: { ...bearerHeaders(account), Accept: 'text/event-stream' },
         body: JSON.stringify(payload),
@@ -310,6 +313,9 @@ export function createWorkbuddyChatProvider(cfg = {}) {
       err.upstreamStatus = res.status;
       if (code !== undefined) err.upstreamCode = code;
       if (code === 11101) err.status = 400;
+      // 4xx（含网关层 HTML 401/403）原样映射，不能一律报成 502：
+      // 鉴权类交给 withAccount 续期/重试，其它由账号池按错误类型决定是否切号
+      if (err.status === undefined && res.status >= 400 && res.status < 500) err.status = res.status;
       if (code === 11128) {
         // 渠道校验：与账号、额度、网络都无关，重试必然同样失败，不能报成 502
         err.status = 400;
