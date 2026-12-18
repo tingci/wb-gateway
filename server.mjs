@@ -2243,13 +2243,22 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && path === '/api/status') return sendJson(res, 200, publicStatus());
 
       if (method === 'GET' && path === '/api/models') {
-        const { images, videos, texts, internal, errors, catalog } = readModelCatalog();
+        // ?site=cn|intl 可按指定站点查看目录（控制台模型弹窗的站点切换用）；
+        // 不传仍跟随当前账号站点，保持旧契约。
+        const siteIds = PRODUCT_CATALOG.activeSiteIds();
+        const rawSite = (url.searchParams.get('site') || '').trim().toLowerCase();
+        if (rawSite && !siteIds.includes(rawSite)) {
+          throw httpError(400, `站点 ${rawSite} 不存在或没有已登录账号，可选：${siteIds.join(' / ')}`);
+        }
+        const { images, videos, texts, internal, errors, catalog } = readModelCatalog(rawSite || null);
         return sendJson(res, 200, {
           active: CONFIG.defaultModel,
           activeVideo: CONFIG.defaultVideoModel,
           activeChat: CONFIG.defaultChatModel,
           allowed: CONFIG.allowedModels,
           branch: CONFIG.modelBranch,
+          site: catalog.site,
+          sites: siteIds,
           catalogSource: catalog,
           catalog: images, // 旧字段名保留，前端与测试都在用
           images,
@@ -2722,13 +2731,17 @@ const server = http.createServer(async (req, res) => {
 
         if (method === 'POST' && action === 'activate') {
           const view = store.activate(id);
-          logger.info(`已切换到账号「${view.label}」`);
+          // sticky 策略下「设为当前」同时把该账号设为所属站点的粘性账号：
+          // 让按钮真正改变该站点的实际调用账号，避免「当前」徽章与粘性账号不一致。
+          // 其它策略或关闭池化时 setSticky 返回 false，只切换当前账号（行为不变）。
+          const sticky = pool.setSticky(view.id);
+          logger.info(`已切换到账号「${view.label}」${sticky ? '，并设为该站点粘性账号' : ''}`);
           // 模型目录跟随当前账号站点：切账号后立即对齐（失败不影响切换结果）。
           // 目录读取 get() 本身也会检测站点漂移，这里是主动提前拉一次。
           try { await PRODUCT_CATALOG.refresh({ force: true }); } catch (e) {
             logger.warn(`切换账号后刷新模型目录失败：${e.message}`);
           }
-          return sendJson(res, 200, { account: view });
+          return sendJson(res, 200, { account: view, sticky });
         }
 
         if (method === 'POST' && action === 'verify') {

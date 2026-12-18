@@ -84,7 +84,7 @@
   th{text-align:left;font-weight:400;color:var(--muted);font-size:12px;padding:0 10px 8px;border-bottom:1px solid var(--border)}
   td{padding:11px 10px;border-bottom:1px solid #F0F0EB;vertical-align:middle}
   tr:last-child td{border-bottom:none}
-  tr.cur td{background:#FAFCFE}
+  tr.cur td{background:#D3E6F7}
   .badge{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid transparent}
   .b-ok{background:var(--green-bg);color:var(--green);border-color:#C7E0A4}
   .b-exp{background:var(--red-bg);color:var(--red);border-color:#F0C4C4}
@@ -316,7 +316,7 @@
         <thead><tr><th style="width:23%">名称</th><th style="width:8%">状态</th><th style="width:14%">积分</th><th style="width:13%">到期时间</th><th style="width:11%">最后成功</th><th>操作</th></tr></thead>
         <tbody id="accBody"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
       </table>
-      <div class="hint" style="margin-top:12px"><b>「当前」账号即默认调用账号</b>：它跟随上方「调用账号策略」选定的账号（sticky 下就是该站点粘住的那个），控制台模型目录也跟随它的站点，所以「当前」与实际调用始终一致。<br>调用方仍可用请求头 <span class="mono">X-Account: &lt;账号名或 id&gt;</span> 对单个请求临时指定账号（优先级最高，且不改变「当前」账号）；未指定时按「调用账号策略」自动选择。<br>「积分」列读作 <span class="mono">剩余 / 本周期总量</span>，两者之差即已用；鼠标悬停可看已用数值与分组明细。</div>
+      <div class="hint" style="margin-top:12px"><b>调用账号策略</b>：在「粘性账号」策略下，每个站点各有一个粘性账号（显示「调用中」、「设为当前」置灰），该站点请求固定使用它，失败/受限才自动切换；点同站点其它账号的「设为当前」即可把它换成本站点新的调用账号。国内版与国际版各自独立，可同时被下游使用（模型 id 带 <span class="mono">cn/</span>、<span class="mono">intl/</span> 前缀即可分别调用）。<br>调用方仍可用请求头 <span class="mono">X-Account: &lt;账号名或 id&gt;</span> 对单个请求临时指定账号（优先级最高，且不改变粘性账号）；未指定时按「调用账号策略」自动选择。模型列表弹窗可切换查看国内版 / 国际版模型目录。<br>「积分」列读作 <span class="mono">剩余 / 本周期总量</span>，两者之差即已用；鼠标悬停可看已用数值与分组明细。</div>
     </div>
 
     <div class="card" id="expiryCard" style="display:none">
@@ -657,7 +657,7 @@ function renderPoolPanel(st, accounts) {
   if (!enabled) {
     hint.innerHTML = '当前由 <span class="mono">ACCOUNT_POOL=0</span> 关闭了账号池与单账号策略；请求只使用「当前」账号或 <span class="mono">X-Account</span>。修改 .env 并重启后生效。';
   } else if (curMode === 'sticky') {
-    hint.innerHTML = '<b>粘性账号</b>：每个站点自动选定一个账号后持续复用，不做逐请求轮询，便于上游 prompt cache 稳定命中；仅在该账号额度耗尽/受限或调用失败时才切换并继续粘住，选择结果写入 pool.json，重启后保持。';
+    hint.innerHTML = '<b>粘性账号</b>：每个站点自动选定一个账号后持续复用（该站点行显示「调用中」、「设为当前」置灰），不做逐请求轮询，便于上游 prompt cache 稳定命中；仅在该账号额度耗尽/受限或调用失败时才切换并继续粘住，选择结果写入 pool.json，重启后保持。可在下方账号列表点同站点其它账号的「设为当前」把它换成本站点新的粘性账号（实际调用账号）。';
   } else if (curMode === 'prefer') {
     hint.innerHTML = '<b>优先消耗</b>：所选账号所属站点每次优先尝试该账号；该账号额度耗尽/受限或失败时，自动回落到同站点其它账号。其它站点仍用粘性账号。';
   } else if (curMode === 'single') {
@@ -810,22 +810,34 @@ async function render() {
     const pinBadge = pinMode
       ? ` <span class="badge ${pinMode === 'single' ? 'b-ok' : 'b-soon'}" style="margin-left:6px" title="${pinMode === 'single' ? '仅使用该账号：只消耗它的积分' : '优先消耗该账号：失败/用完后回落到同站点其它账号'}">${pinMode === 'single' ? '仅用' : '优先'}</span>`
       : '';
-    const isSticky = !!(st.pool?.enabled && st.pool.mode === 'sticky'
+    const stickyMode = !!(st.pool?.enabled && st.pool.mode === 'sticky');
+    const isSticky = !!(stickyMode
       && Object.values(st.pool.stickyAccounts || {}).some((x) => x.id === a.id));
-    // 当前账号已跟随实际调用账号：a.current 与「调用中」是同一件事，仅当前账号显示「当前」，
-    // 其它站点的粘性账号显示「调用中」，避免同一行出现两个含义重叠的徽章。
-    const stickyBadge = (!a.current && isSticky)
+    // sticky 模式按站点表达选中：每个站点的粘性账号 = 该站点实际调用账号，
+    // 显示「调用中」并置灰「设为当前」；不再用单一全局「当前」徽章（两个站点各有
+    // 一个调用账号，只标一个会造成误导）。prefer/single 模式保持原有「当前」展示。
+    const currentBadge = (!stickyMode && a.current)
+      ? ' <span class="badge b-ok" style="margin-left:6px" title="当前账号：默认调用账号；模型目录站点也跟随它">当前</span>'
+      : '';
+    const stickyBadge = isSticky
       ? ' <span class="badge b-soon" style="margin-left:6px" title="粘性账号：本站点当前实际用它调用模型，失败/受限后才切换">调用中</span>'
       : '';
-    return `<tr class="${a.current ? 'cur' : ''}">
-      <td><div>${esc(a.label)}${a.current ? ' <span class="badge b-ok" style="margin-left:6px" title="当前账号：默认调用账号，跟随「调用账号策略」选定的账号；模型目录站点也跟随它">当前</span>' : ''}${siteBadge}${pinBadge}${stickyBadge}</div>
+    const selectedRow = stickyMode ? isSticky : a.current;
+    const activateDisabled = stickyMode ? isSticky : a.current;
+    const activateTitle = stickyMode
+      ? (isSticky
+        ? '已是本站点粘性账号（调用中）：本站点请求固定使用它，失败/受限才自动切换'
+        : '设为本站点粘性账号（调用中）：点击后本站点请求改为使用它，失败/受限才切换')
+      : '设为当前账号：默认调用账号切到它，控制台模型目录也跟随它的站点';
+    return `<tr class="${selectedRow ? 'cur' : ''}">
+      <td><div>${esc(a.label)}${currentBadge}${siteBadge}${pinBadge}${stickyBadge}</div>
           <div class="mono muted">${esc(a.uid || '—')} · 尾号 ${esc(a.tokenTail)}${a.hasRefreshToken ? ' · 可续期' : ''}</div></td>
       <td>${badge}</td>
       <td class="nowrap">${creditCell}</td>
       <td class="nowrap">${a.status === 'expired' && !a.expiresAt ? '已过期' : fmtLeft(a.expiresAt)}<div class="muted" style="font-size:11.5px">${a.expiresAt ? fmtTime(a.expiresAt) : ' '}</div></td>
       <td class="nowrap">${fmtTime(a.lastOkAt)}</td>
       <td><div class="actions">
-        <button data-act="activate" data-id="${a.id}" ${a.current ? 'disabled' : ''} title="设为当前账号：默认调用账号切到它，控制台模型目录也跟随它的站点；sticky 策略下若该站点已有粘性账号，下次请求仍会按策略选号">设为当前</button>
+        <button data-act="activate" data-id="${a.id}" ${activateDisabled ? 'disabled' : ''} title="${esc(activateTitle)}">设为当前</button>
         <button data-act="verify" data-id="${a.id}">探活</button>
         <button data-act="refresh" data-id="${a.id}" ${a.hasRefreshToken ? '' : 'disabled'} title="用 refreshToken 立刻换一次 accessToken。平时到期会自动续期，这里只是手动催一次">立即续期</button>
         <button data-act="fill" data-id="${a.id}" title="整体替换该账号的 accessToken / refreshToken（PATCH 覆盖，不会新增账号）。更新后同样享受自动续期">替换凭据</button>
@@ -849,14 +861,15 @@ document.addEventListener('click', async (e) => {
   btn.disabled = true;
   try {
     if (act === 'activate') {
-      await api(`/api/accounts/${id}/activate`, { method: 'POST' });
+      const r = await api(`/api/accounts/${id}/activate`, { method: 'POST' });
       // 目录跟随当前账号：activate 接口已在服务端强制刷新目录，
       // 若模型弹窗正开着就同步重载，让用户立刻看到新账号可用模型。
+      const msg = r?.sticky ? '已设为本站点粘性账号（调用中）' : '已设为当前账号';
       if (modalKind() === 'models') {
         await openModels();
-        toast('已设为当前账号，模型列表已更新');
+        toast(msg + '，模型列表已更新');
       } else {
-        toast('已设为当前账号');
+        toast(msg);
       }
     }
     if (act === 'verify') {
@@ -1223,22 +1236,28 @@ async function openApiConfig(reveal = false) {
   }
 }
 
-async function openModels() {
+let modelsViewSite = null; // 模型弹窗当前查看的站点；null = 跟随当前账号站点
+
+async function openModels(siteView = null) {
   const reopened = modalKind() === 'models'; // 切换账号后自动重开，保留在模型弹窗内
+  modelsViewSite = siteView || null;
+  const qs = modelsViewSite ? `?site=${encodeURIComponent(modelsViewSite)}` : '';
   openModal('模型列表', '<div class="muted">加载中…</div>', { wide: true, kind: 'models' });
   try {
-    const d = await api('/api/models');
+    const d = await api('/api/models' + qs);
     const cs = d.catalogSource || {};
-    const site = cs.site || 'cn';
+    const site = d.site || cs.site || 'cn';
+    const sites = Array.isArray(d.sites) && d.sites.length ? d.sites : [site];
     const fetched = cs.fetchedAt ? new Date(cs.fetchedAt).toLocaleString('zh-CN', { hour12: false }) : '—';
-    // 目录跟随当前账号站点：一眼确认当前列的是哪一版、哪个账号的模型。
-    const banner = `<div class="banner-ok" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px">
-      <span>当前目录：<b>${esc(siteName(site))}</b> · 来源 ${esc(cs.account || '本机配置')} · 更新于 ${esc(fetched)}
-        <span class="muted" style="font-size:11.5px">（切换账号后自动更新为对应版本）</span></span>
-      <button id="btnModelRefresh" style="white-space:nowrap">刷新目录</button>
+    // 按站点查看：可切换国内版 / 国际版目录；默认跟随当前账号所在站点。
+    const siteTabs = sites.map((id) => `<button type="button" data-model-site="${esc(id)}" class="${id === site ? 'primary' : ''}" title="查看${id === 'intl' ? '国际版' : '国内版'}模型目录">${id === 'intl' ? '国际版' : '国内版'}</button>`).join('');
+    const banner = `<div class="banner-ok" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <span>模型目录：<b>${esc(siteName(site))}</b> · 来源 ${esc(cs.account || '本机配置')} · 更新于 ${esc(fetched)}
+        <span class="muted" style="font-size:11.5px">${modelsViewSite ? '（手动查看该站点）' : '（默认跟随当前调用站点）'}</span></span>
+      <span style="display:flex;gap:6px;align-items:center;white-space:nowrap">${siteTabs}<button id="btnModelRefresh">刷新目录</button></span>
     </div>
     <div class="muted" style="font-size:11.5px;margin:-4px 0 12px;line-height:1.7">
-      此处按当前账号站点展示明细（可直接复制旧 id）；对外 <span class="mono">/v1/models</span> 已合并国内 / 国际站点，id 带
+      此处按所选站点展示明细（可直接复制旧 id）；对外 <span class="mono">/v1/models</span> 已合并国内 / 国际站点，id 带
       <span class="mono">cn/</span>、<span class="mono">intl/</span> 前缀（如 <span class="mono">intl/gpt-6.3-astra</span>），下游一次配置即可选两边模型。
     </div>`;
 
@@ -1340,13 +1359,18 @@ async function openModels() {
       <div class="muted" style="font-size:12px;line-height:1.7">目录只表示"客户端认识哪些 id"，不代表你有权限调用。改默认模型用 .env 的 <span class="mono">DEFAULT_IMAGE_MODEL</span> / <span class="mono">DEFAULT_VIDEO_MODEL</span> / <span class="mono">DEFAULT_CHAT_MODEL</span> 后重启；单次覆盖用请求体的 <span class="mono">model</span> 字段（图像受白名单约束）。</div>
     `, { wide: true, kind: 'models' });
 
+    // 站点切换：按所选站点重新读取目录（/api/models?site=cn|intl）
+    for (const tab of document.querySelectorAll('#modalBody [data-model-site]')) {
+      tab.onclick = () => openModels(tab.dataset.modelSite || null);
+    }
+
     // 刷新目录：先让服务端对齐当前账号站点，再重新拉取列表
     $('btnModelRefresh').onclick = async (ev) => {
       const b = ev.currentTarget;
       b.disabled = true; b.textContent = '刷新中…';
       try {
         await api('/api/catalog/refresh', { method: 'POST' });
-        await openModels();
+        await openModels(modelsViewSite);
       } catch (err) {
         toast(`刷新失败：${err.message}`, true);
         b.disabled = false; b.textContent = '刷新目录';
@@ -1408,7 +1432,7 @@ async function openMcp() {
   }
 }
 
-$('btnModels').onclick = openModels;
+$('btnModels').onclick = () => openModels();
 $('btnApi').onclick = () => openApiConfig();
 $('btnMcp').onclick = openMcp;
 $('btnUploads').onclick = openUploads;

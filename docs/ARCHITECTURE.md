@@ -174,7 +174,7 @@
 
 `ACCOUNT_POOL=1` 默认开。不传 `X-Account` 时，同站点多个账号按控制台「调用账号策略」选择：
 
-- **粘性账号（默认）**：每个站点自动选定一个账号后持续复用，不逐请求轮询（逐请求轮询会破坏上游 prompt cache）；跳过 `expired`、冷却中或余额缓存显示已用尽的账号；遇到鉴权失效、额度不足、限流或该账号未开通该模型时，才切到同站点下一个账号并继续粘住（额度类失败冷却 `POOL_COOLDOWN_SEC=60` 秒）。粘住账号按站点写进 `data/pool.json` 的 `sticky` 字段，重启保持。旧配置 `mode=pool` 作为兼容别名静默迁移到 `sticky`。
+- **粘性账号（默认）**：每个站点自动选定一个账号后持续复用，不逐请求轮询（逐请求轮询会破坏上游 prompt cache）；跳过 `expired`、冷却中或余额缓存显示已用尽的账号；遇到鉴权失效、额度不足、限流或该账号未开通该模型时，才切到同站点下一个账号并继续粘住（额度类失败冷却 `POOL_COOLDOWN_SEC=60` 秒）。粘住账号按站点写进 `data/pool.json` 的 `sticky` 字段，重启保持。旧配置 `mode=pool` 作为兼容别名静默迁移到 `sticky`。控制台在 sticky 下按站点表达选中：每个站点的粘性账号显示「调用中」且「设为当前」置灰（不再显示单一全局「当前」徽章，避免两站点各有调用账号却只标一个）；其它账号点「设为当前」即调用 `pool.setSticky(id)` 替换为该站点粘性账号（并清其冷却/余额缓存）。全局 `store.current` 仍用于模型目录默认站点与无前缀模型的站点偏好；模型弹窗可用 `/api/models?site=cn|intl` 切换查看两站点目录。
 - **优先消耗所选账号**：该账号所属站点每次优先用它；它额度耗尽 / 受限或失败时回落到同站点其它账号，其它站点仍用粘性账号。
 - **仅使用所选账号**：该账号所属站点只调用它，不轮换、失败也不切号；其它站点仍用粘性账号。
 
@@ -291,7 +291,7 @@ id 前缀决定协议，所以留了 `WB_MODEL_BRANCH=auto|hunyuan|openai` 强�
 
 ### 6.2 站点前缀与能力字段
 
-`/v1/models` 合并所有已登录站点，id 形如 `intl/gpt-6.3-astra`、`cn/fast-model`，附 `site` / `base_model`；`?site=`、`?kind=` 可过滤。站点前缀解析在 `sites.mjs#parseModelRef`：**仅第一段命中站点 id 才拆**，避免误拆 `custom-local:qwen/...`。无前缀旧 id 仍兼容（当前站点优先，否则自动落到含该模型的站点）。`/api/models` 仍只展示当前站点。
+`/v1/models` 合并所有已登录站点，id 形如 `intl/gpt-6.3-astra`、`cn/fast-model`，附 `site` / `base_model`；`?site=`、`?kind=` 可过滤。站点前缀解析在 `sites.mjs#parseModelRef`：**仅第一段命中站点 id 才拆**，避免误拆 `custom-local:qwen/...`。无前缀旧 id 仍兼容（当前站点优先，否则自动落到含该模型的站点）。`/api/models` 默认展示当前站点，`?site=cn|intl` 可按站点查看。
 
 条目形状：`{ id, object, created, owned_by, kind, architecture{modality,input_modalities,output_modalities}, modalities{input,output} }`。`kind` 是网关自有扩展（`?kind=` 过滤与既有接入方依赖，**不能删**）；`architecture.*` 对齐 OpenRouter，`modalities.*` 对齐 models.dev / AI SDK，纯增量。判定函数 `modelModalities()` 在 `server.mjs` 里紧跟 `readModelCatalog`。
 

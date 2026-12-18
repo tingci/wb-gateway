@@ -427,6 +427,7 @@ OpenAI 的 Model 对象只有 `id`/`object`/`created`/`owned_by`，**规范本�
 
 ```http
 GET /api/models
+GET /api/models?site=cn      # 指定站点（cn / intl）；不传=当前账号所在站点
 ```
 
 比 `/v1/models` 多出分类详情与诊断信息：
@@ -438,6 +439,8 @@ GET /api/models
   "activeChat": "fast-model",
   "allowed": [],
   "branch": "auto",
+  "site": "cn",
+  "sites": ["cn", "intl"],
   "catalogSource": { "source": "upstream", "sourceLabel": "上游 /v3/config", "models": 87, "upstreamModels": 60, "extraLocal": 27, "fetchedAt": 1794046970000 },
   "catalog": [],
   "images": [{ "id": "hunyuan-image-v3.0", "name": "混元生图 3.0", "canEdit": true }],
@@ -448,7 +451,7 @@ GET /api/models
 }
 ```
 
-`catalog` 是 `images` 的旧字段名，为兼容保留。控制台视图仍只展示**当前账号所在站点**的明细（`catalogSource.site`）；对外 `/v1/models` 才是合并列表（带 `cn/`、`intl/` 前缀）。
+`catalog` 是 `images` 的旧字段名，为兼容保留。`site` 是本次实际返回的站点，`sites` 是当前有已登录账号的站点列表。不传 `site` 时展示**当前账号所在站点**的明细（`catalogSource.site`）；`?site=cn|intl` 可按指定站点查看（控制台模型弹窗的站点切换用），站点无账号时返回 400。对外 `/v1/models` 才是合并列表（带 `cn/`、`intl/` 前缀）。
 
 ### 5.3 刷新模型目录
 
@@ -464,7 +467,7 @@ POST /api/catalog/refresh
 
 `ok:false` 表示这次没拿到上游目录（沿用了旧缓存），原因看 `errors`。
 
-**多站点目录与刷新**：每个已登录站点各自维护 `GET /v3/config` 目录，缓存按站点隔离（`product-catalog.json` = 国内版，`product-catalog-intl.json` = 国际版）；本接口会刷新所有有账号的站点，`/api/models` 的 `catalogSource.site` 标明当前展示的是哪个站点。
+**多站点目录与刷新**：每个已登录站点各自维护 `GET /v3/config` 目录，缓存按站点隔离（`product-catalog.json` = 国内版，`product-catalog-intl.json` = 国际版）；本接口会刷新所有有账号的站点，`/api/models` 的 `catalogSource.site` 标明当前展示的是哪个站点；查看另一站点用 `GET /api/models?site=intl`。
 
 ### 5.4 模型命名、站点前缀与账号池
 
@@ -479,7 +482,7 @@ POST /api/catalog/refresh
 
 - 默认 `ACCOUNT_POOL=1`：每个站点自动选定一个账号后持续复用，优先跳过 `expired`、冷却中或余额缓存显示已用尽的账号；某账号因鉴权失效、额度不足、限流或未开通该模型失败时，才切换到同站点下一账号（默认冷却 `POOL_COOLDOWN_SEC=60` 秒）并继续粘住。逐请求轮询会造成上游 prompt cache 失效，已不再提供。
 - **控制台调用策略（热生效）**：在控制台「账号」卡片顶部选择「粘性账号 / 优先消耗所选账号 / 仅使用所选账号」，或调用 `GET/POST /api/pool`（见 8.3）。策略存 `data/pool.json`，切换只影响之后的新请求。
-  - `sticky`（默认）：每个站点自动选定一个账号后持续复用，不做逐请求轮询；仅在该账号额度耗尽/受限、被冷却或调用失败时才切换到下一个并继续粘住。粘住的账号按站点写入 `data/pool.json` 的 `sticky` 字段，重启进程仍保持，适合长会话需要稳定命中上游 prompt cache 的场景。同一请求内的失败重试与下一请求选中的账号相同。
+  - `sticky`（默认）：每个站点自动选定一个账号后持续复用，不做逐请求轮询；仅在该账号额度耗尽/受限、被冷却或调用失败时才切换到下一个并继续粘住。粘住的账号按站点写入 `data/pool.json` 的 `sticky` 字段，重启进程仍保持，适合长会话需要稳定命中上游 prompt cache 的场景。同一请求内的失败重试与下一请求选中的账号相同。控制台在 sticky 模式下按站点展示：每个站点的粘性账号显示「调用中」且其「设为当前」置灰，其它账号点「设为当前」即替换该站点粘性账号。
   - `prefer`：所选账号所属站点每次优先尝试它；额度耗尽/受限或失败时自动回落到同站点其它账号。
   - `single`：所选账号所属站点只调用它，不轮换、失败不切号（适合专注消耗该账号积分）。
   - `prefer` / `single` 需要 `accountId`；`sticky` 不需要（传也会被忽略）。旧值 `pool` 作为兼容别名静默迁移到 `sticky`。
@@ -878,7 +881,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | POST | `/api/accounts` | 新增；请求体 `{ accessToken, refreshToken?, label?, uid?, domain?, type?, enterpriseId?, site?, baseUrl?, platform? }`，成功 `201`。`site` 取 `cn`/`intl`，给出时按站点表自动补 `baseUrl`/`platform` |
 | PATCH | `/api/accounts/{id}` | 局部更新，未提供的字段沿用旧值 |
 | DELETE | `/api/accounts/{id}` | 删除 |
-| POST | `/api/accounts/{id}/activate` | 切换当前账号（默认调用账号，模型目录也跟随它的站点；sticky 策略下若该站点已有粘性账号，下次请求仍按策略选号） |
+| POST | `/api/accounts/{id}/activate` | 切换当前账号；模型目录跟随它的站点。**sticky 策略下同时把该账号设为所属站点的粘性账号**（真正切换该站点实际调用账号，并清除该账号冷却/余额缓存），响应 `{ account, sticky: true }`；prefer/single 或关闭池化时 `sticky: false`，仅切换当前账号 |
 | POST | `/api/accounts/{id}/verify` | 探活；成功 `{ ok:true, accounts: N }`，失效 `401`，上游异常 `502` |
 | POST | `/api/accounts/{id}/refresh` | 强制续期 |
 
@@ -1127,14 +1130,14 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | GET | `/healthz` | 健康检查（免鉴权） |
 | POST | `/api/login` / `/api/logout` | 换取 / 清除会话 Cookie |
 | GET | `/api/status` | 运行状态 |
-| GET | `/api/models` | 模型分类详情 |
+| GET | `/api/models` | 模型分类详情（`?site=cn|intl` 按站点查看；不传跟随当前账号站点） |
 | POST | `/api/catalog/refresh` | 刷新模型目录 |
 | GET | `/api/api-config` | API 接入信息（`?reveal=1` 显示明文密钥） |
 | GET | `/api/mcp-config` | MCP 配置 |
 | GET/POST | `/api/pool` | 查看 / 切换调用账号策略（粘性账号 / 优先消耗 / 仅使用指定账号） |
 | GET/POST | `/api/accounts` | 列出 / 新增账号 |
 | PATCH/DELETE | `/api/accounts/{id}` | 更新 / 删除账号 |
-| POST | `/api/accounts/{id}/activate` | 切换当前账号 |
+| POST | `/api/accounts/{id}/activate` | 切换当前账号；sticky 下同时设为该站点粘性账号 |
 | POST | `/api/accounts/{id}/verify` | 探活 |
 | POST | `/api/accounts/{id}/refresh` | 强制续期 |
 | GET | `/api/credits` | 积分余额（`?refresh=1`） |
