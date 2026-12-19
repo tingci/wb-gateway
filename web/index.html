@@ -125,6 +125,7 @@
   .model-row:hover td{background:#FAFCFE}
   .pill{display:inline-block;padding:0 7px;border-radius:99px;font-size:11.5px;background:#F1EFE8;color:var(--muted);border:1px solid var(--border-strong);margin-right:4px}
   .pill-on{background:#EAF3EC;color:#2C6B44;border-color:#BFD9C8}
+  .pill-paid{background:var(--amber-bg);color:var(--amber);border-color:#EFD3A8}
   .credit-v{font-family:var(--mono);font-size:13.5px;color:#22221F}
   .banner-ok{background:#EAF3EC;border:1px solid #BFD9C8;color:#2C6B44;border-radius:8px;padding:9px 12px;font-size:12.5px;line-height:1.6;margin-bottom:4px}
   /* ---------- 调用账号策略 ---------- */
@@ -1258,7 +1259,8 @@ async function openModels(siteView = null) {
     </div>
     <div class="muted" style="font-size:11.5px;margin:-4px 0 12px;line-height:1.7">
       此处按所选站点展示明细（可直接复制旧 id）；对外 <span class="mono">/v1/models</span> 已合并国内 / 国际站点，id 带
-      <span class="mono">cn/</span>、<span class="mono">intl/</span> 前缀（如 <span class="mono">intl/gpt-6.3-astra</span>），下游一次配置即可选两边模型。
+      <span class="mono">cn/</span>、<span class="mono">intl/</span> 前缀（如 <span class="mono">intl/gpt-6.3-astra</span>），下游一次配置即可选两边模型。<br>
+      带 <span class="pill pill-paid">Pro 专属</span> 标记的模型来自上游权限分层，<b>只有付费账号能调用</b>，免费账号会报 <span class="mono">not allowed for user type</span>；目录列出它不代表你有权限。
     </div>`;
 
     const imgRows = (d.images || d.catalog || []).map((m) => `<tr class="model-row" data-id="${esc(m.id)}">
@@ -1288,6 +1290,7 @@ async function openModels(siteView = null) {
         m.supportsImages ? '<span class="pill">视觉</span>' : '',
         m.supportsToolCall ? '<span class="pill">工具</span>' : '',
         m.supportsReasoning ? '<span class="pill">推理</span>' : '',
+        m.tier?.paidOnly ? `<span class="pill pill-paid" title="${esc(m.tier.hint)}">${esc(m.tier.label)}</span>` : '',
       ].join('');
       const ch = m.channel ? `<span class="muted" style="font-size:11px"> · ${esc(m.channel.label)}</span>` : '';
       return `<tr class="model-row" data-id="${esc(m.id)}" title="${esc(m.description || '')}">

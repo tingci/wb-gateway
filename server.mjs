@@ -616,6 +616,33 @@ function isDefaultForSite(cfgModel, site, modelId) {
 }
 
 /**
+ * 把上游 /v3/config 的 modelTiers 归一化成「模型 id → 权限档位」映射。
+ *
+ * 权限是账号维度的硬限制，与单价无关：paywall 档位的模型只有付费账号能调，
+ * 免费账号调用会被上游回 `model [x] is not allowed for user type [personal_free_user]`。
+ * 目录里列出某模型只代表"认识这个 id"，不代表当前账号有权限——这层信息此前被
+ * catalog 解析层丢掉，现随目录缓存一起透传，在这里还原给控制台与 /v1/models 标注。
+ *
+ * @param {object} catalog PRODUCT_CATALOG.get(site) 的返回值
+ * @returns {Map<string, {paidOnly:boolean,label:string,hint:string,requiredUserType:string}>} 模型 id → paywall 档位
+ */
+function paywallTierOf(catalog) {
+  const tiers = Array.isArray(catalog?.modelTiers) ? catalog.modelTiers : [];
+  const map = new Map();
+  for (const t of tiers) {
+    if (!t || t.enabled === false || t.accessMode !== 'paywall') continue;
+    const info = {
+      label: t.badge?.label || t.badge?.labelEn || 'Pro 专属',
+      hint: t.hover?.textZh || t.hover?.textEn || '模型仅面向 Pro 用户开放。',
+      requiredUserType: t.requiredUserType || t.tier || '',
+      paidOnly: true,
+    };
+    for (const id of (Array.isArray(t.modelIds) ? t.modelIds : [])) map.set(String(id), info);
+  }
+  return map;
+}
+
+/**
  * 分类某个站点的模型目录。
  * @param {string|null} [siteId] 不传=当前账号站点；传了按指定站点取（供合并列表逐站点调用）
  * @param {object} [opts]
@@ -636,6 +663,8 @@ function readModelCatalog(siteId = null, { alias = false } = {}) {
   const seen = new Set();
   // 每次调用都取目录：上游刷新后无需重启即可生效
   const catalog = siteId ? PRODUCT_CATALOG.get(site) : PRODUCT_CATALOG.get();
+  // 付费档位映射：上游 modelTiers 的 paywall 条目，用于标注「需要付费账号」
+  const paywall = paywallTierOf(catalog);
 
   for (const { m, source } of catalog.models) {
     const tags = (Array.isArray(m.tags) ? m.tags : []).map(String);
@@ -704,6 +733,8 @@ function readModelCatalog(siteId = null, { alias = false } = {}) {
       supportsReasoning: !!m.supportsReasoning,
       maxInputTokens: m.maxInputTokens ?? null,
       maxOutputTokens: m.maxOutputTokens ?? null,
+      // 权限标注：命中 paywall 档位时前端显示「Pro 专属」并给出提示，不改变路由行为
+      tier: paywall.get(m.id) || null,
     };
 
     // 有单价 = 计费模型 = 可直调；没有的归内部辅助组
@@ -2805,6 +2836,8 @@ const server = http.createServer(async (req, res) => {
           base_model: item.baseModel || item.id, // 网关扩展：剥离站点前缀后的上游真实模型 id
           architecture: { modality, input_modalities: input, output_modalities: output },
           modalities: { input, output },
+          // 网关扩展：命中上游 paywall 档位时给出权限提示；普通模型不携带该字段
+          ...(item.tier ? { tier: { paid_only: true, label: item.tier.label, hint: item.tier.hint, required_user_type: item.tier.requiredUserType } } : {}),
         });
       });
 

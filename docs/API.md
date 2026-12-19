@@ -386,7 +386,13 @@ GET /v1/models?site=cn|intl        # 可选：只看某个站点
       "site": "intl",
       "base_model": "gpt-6.3-astra",
       "architecture": { "modality": "text->text", "input_modalities": ["text"], "output_modalities": ["text"] },
-      "modalities": { "input": ["text"], "output": ["text"] }
+      "modalities": { "input": ["text"], "output": ["text"] },
+      "tier": {
+        "paid_only": true,
+        "label": "Pro Only",
+        "hint": "模型仅面向 Pro 用户开放。",
+        "required_user_type": "standard"
+      }
     },
     {
       "id": "cn/fast-model",
@@ -412,8 +418,11 @@ GET /v1/models?site=cn|intl        # 可选：只看某个站点
 | `base_model` | 网关自有扩展 | 剥离站点前缀后真正发给上游的模型 id（下游请求用完整 `id` 即可） |
 | `architecture.modality` / `input_modalities` / `output_modalities` | OpenRouter 约定 | 聚合类客户端的能力探测 |
 | `modalities.input` / `output` | models.dev / AI SDK 约定 | 同上，与 `architecture` 取值一致 |
+| `tier` | 网关自有扩展 | **仅付费专属模型携带**：`{ paid_only:true, label, hint, required_user_type }`，来自上游 `modelTiers` 的 paywall 档位；普通模型无此字段 |
 
 OpenAI 的 Model 对象只有 `id`/`object`/`created`/`owned_by`，**规范本身不携带模态信息**；`kind` 是网关的扩展字段，为了不破坏已接入的下游而保留。三组字段说的是同一件事，取任意一组即可，都不认时按 `kind` 兜底。
+
+**权限标注**：目录列出某模型只代表"认识这个 id"，不代表当前账号有权限调用。`tier.paid_only=true` 的模型来自上游 `modelTiers` 的 paywall 分层，**只有付费账号能调用**，免费账号调用会返回 400 `model [x] is not allowed for user type [personal_free_user]`。控制台模型弹窗对这类模型显示 `Pro Only` 标记。标注数据跟随上游目录刷新（缓存在 `data/product-catalog-intl.json` 等文件的 `modelTiers` 字段），上游未下发时降级为"不标注"。额度是否够、模型是否在目录里、账号是否有权限是三件独立的事。
 
 输入模态的判定只复用目录里已有的标签，不额外探测：图像模型带 `image-to-image` / `image-edit` 标签（即 `canEdit`）才声明 `image` 输入，视频模型带 `image-to-video` 才声明，文本模型**一律**只报 `text`。最后这条是有意为之——上游 `product.json` 给全部 45 个文本模型都写了 `supportsImages: true`，那是协议级标记而非真实能力，照它输出会把 DeepSeek-V3.1 这类纯文本模型标成视觉模型，下游带图请求会直接失败。总体原则是宁可少报能力，也不让客户端误判输入类型。`created` 取目录拉取时刻（本机目录回落到进程启动时刻），仅供排序 / 缓存键使用，不是模型上架时间。
 
@@ -452,6 +461,8 @@ GET /api/models?site=cn      # 指定站点（cn / intl）；不传=当前账号
 ```
 
 `catalog` 是 `images` 的旧字段名，为兼容保留。`site` 是本次实际返回的站点，`sites` 是当前有已登录账号的站点列表。不传 `site` 时展示**当前账号所在站点**的明细（`catalogSource.site`）；`?site=cn|intl` 可按指定站点查看（控制台模型弹窗的站点切换用），站点无账号时返回 400。对外 `/v1/models` 才是合并列表（带 `cn/`、`intl/` 前缀）。
+
+`texts[]` 中的付费专属模型额外带 `tier: { paid_only:true, label, hint, requiredUserType }`（含义同 5.1 节的 `/v1/models` 扩展字段），非付费模型无此字段；控制台据此显示 `Pro Only` 标记。
 
 ### 5.3 刷新模型目录
 
