@@ -177,6 +177,7 @@
 - **粘性账号（默认）**：每个站点自动选定一个账号后持续复用，不逐请求轮询（逐请求轮询会破坏上游 prompt cache）；跳过 `expired`、冷却中或余额缓存显示已用尽的账号；遇到鉴权失效、额度不足、限流或该账号未开通该模型时，才切到同站点下一个账号并继续粘住（额度类失败冷却 `POOL_COOLDOWN_SEC=60` 秒）。粘住账号按站点写进 `data/pool.json` 的 `sticky` 字段，重启保持。旧配置 `mode=pool` 作为兼容别名静默迁移到 `sticky`。控制台在 sticky 下按站点表达选中：每个站点的粘性账号显示「调用中」且「设为当前」置灰（不再显示单一全局「当前」徽章，避免两站点各有调用账号却只标一个）；其它账号点「设为当前」即调用 `pool.setSticky(id)` 替换为该站点粘性账号（并清其冷却/余额缓存）。全局 `store.current` 仍用于模型目录默认站点与无前缀模型的站点偏好；模型弹窗可用 `/api/models?site=cn|intl` 切换查看两站点目录。
 - **优先消耗所选账号**：该账号所属站点每次优先用它；它额度耗尽 / 受限或失败时回落到同站点其它账号，其它站点仍用粘性账号。
 - **仅使用所选账号**：该账号所属站点只调用它，不轮换、失败也不切号；其它站点仍用粘性账号。
+- **自动选号排序 `order`**（`data/pool.json` 的 `order` 字段，热生效）：`list` 默认按 `accounts.json` 创建时间升序（即旧行为，所以新加账号总排在后面、旧账号耗尽前不会被选中）；`credits` 按 `CreditsService.peek().left` 降序；`expiring` 按 30 天到期索引 `earliestExpireAt` 升序（同档按余额降序）；`smart` 优先「30 天内到期且余额 ≥ 100」再按到期时间升序，尾量/无到期数据靠后。排序在 `#orderedCandidates()` 里统一作用于 `base`，因此首次选定与 `fail()` 的 `#orderedFrom()` 推进方向一致。到期索引来自 `credits.expiring({days:30})` 的复用（`warm()` 5 分钟节流 + `noteExpiry()` 接收控制台/巡检结果），**不随每个请求打计费接口**；切换 `order` 会清空 `sticky` 让新排序立刻生效。
 
 失败切换的两个关键实现点：`fail()` 必须先写冷却再推进 sticky，否则两账号同时受限会 A→B→A 横跳；无健康候选时保持当前粘住不动。`#orderedFrom()` 保证"本次请求 failover 切到的账号"与"下次请求粘住的账号"相同。限流正则覆盖中英文（`频率限制` / `frequency limit` / `usage exceeds`）。
 
@@ -205,16 +206,26 @@
 | 探活 | `GET /v2/plugin/account`（Bearer，不消耗图像额度） |
 | 登录 | `POST /v2/plugin/auth/state?platform=…` → 轮询 `GET /v2/plugin/auth/token?state=` |
 
-### 5.1 图像请求体按 id 前缀分两支（`buildBaseRequestBody`）
+### 5.1 图像请求体按 id 前缀分两支（`providers/workbuddy.mjs` 的 `buildBody`）
 
 ```jsonc
 // model 以 hunyuan- 开头
-{ "model":"hunyuan-image-v3.0", "prompt":"…", "size":"1024x1024", "n":1, "footnote":"…", "revise":{"value":true} }
+{ "model":"hunyuan-image-alpha", "prompt":"…", "size":"1024x1024", "n":1, "footnote":"…", "revise":{"value":true} }
 // 其他（含 hy-image-3.5 这类 id）
-{ "model":"hy-image-3.5", "prompt":"…", "size":"1024x1024", "response_format":"b64_json", "n":1, "quality":"…" }
+{ "model":"hy-image-3.5", "prompt":"…", "size":"1024x1024", "response_format":"b64_json", "n":1, "footnote":"…", "quality":"…" }
 ```
 
-id 前缀决定协议，所以留了 `WB_MODEL_BRANCH=auto|hunyuan|openai` 强制指定。`hy-image-3.5-preview` 这个 id **不存在**（上游 400 / `14401 route config not found`），真实路由是 `hy-image-3.5`；它走 OpenAI 嵌套响应 `data.data[].url` + `data.usage.credit`，与 `postJson` 返回 `json.data` 正好对齐，provider 无需改；即使请求 `response_format:b64_json` 上游也只回 url。
+id 前缀决定协议，所以留了 `WB_MODEL_BRANCH=auto|hunyuan|openai` 强制指定。`hy-image-3.5-preview` 这个 id **不存在**（上游 400 / `14401 route config not found`），真实路由是 `hy-image-3.5`；它走 OpenAI 嵌套响应 `data.data[].url` + `data.usage.credit`，与 `postJson` 返回 `json.data` 正好对齐；即使请求 `response_format:b64_json` 上游也只回 url。
+
+上游 Go struct 字段经零额度类型错配探测确认（见 `tmp/probe-im35-schema.mjs` / `probe-im35-nested.mjs`）：
+
+- `CreateImageRequest`（`/v2/images/generations`）：`prompt, n, size, quality, style, background, response_format, footnote, moderation(string), revise(BoolWrapper), use_search_tool(BoolWrapper), user, extra_parameters{aspect_ratio,resolution}, stream`。**没有** `image` / `messages` / `generation_mode` / `task_type`。
+- `EditImageRequest`（`/v2/images/edits`）：以上全部 + `image([]string)`, `image_url([]string)`, `image_data([][]uint8)`, `mask(string)`, `seed(int32)`, `input_fidelity`, `messages([]*ImageMessage)`。
+  - `image` **单图也必须是数组**；此前 provider 单图发字符串会触发 `11101 cannot unmarshal string into Go struct field EditImageRequest.image of type []string`。
+  - `BoolWrapper` 统一由网关把布尔值包成 `{value:<bool>}`；`seed` 由网关限制在非负 int32。
+  - `extra_parameters.aspect_ratio` / `resolution` 在当前 `hy-image-3.5` 路由的支持列表为空（`14401 not in supported list: []`），尺寸请走网关的 `size` / `aspect_ratio` 换算。
+
+**多轮编辑 SSE 路径**：`/v2/images/edits` 带非空 `messages` 时必须同时设 `stream=true`（否则 `11101 multi-round messages is only supported when stream=true`）。网关用 `postText` 消费 SSE（`delta.type ∈ {truncation_info,role,reasoning,answer,tool_call,image_size,image}`），取 `image` delta 与末帧 `assembled_history` / `usage` / `model` / `round`，转回标准 JSON；仅 cn 后端支持，intl `maas` 后端返回 `11103 stream=true is not supported by backend [maas]`，且 SSE 走的是 `HY-Image-3.5-Preview-4090-Tob-v1.1`（Preview 多轮后端）而非正式版 3.5。上游 SSE 偶发返回 `cos-internal` 内网地址，`publicImageUrl()` 统一替换为同 bucket 公网 `cos.<region>.myqcloud.com` 签名地址（含 `assembled_history` 内图片）。
 
 上游尺寸约束：宽、高 ∈ `[512,2048]` 且宽×高 ≤ `1024×1024`，超限报 `14402` 且不扣费。`aspect_ratio` 是网关侧能力：五个常用比例走固定表，其他任意 `宽:高` 按上游约束现算（短边向下对齐到 16 的倍数做锚点，长边按比例回算，再压到面积上限内），无解时返回最接近的可表达尺寸并在 `warnings` 里说明。
 
@@ -283,7 +294,7 @@ id 前缀决定协议，所以留了 `WB_MODEL_BRANCH=auto|hunyuan|openai` 强�
 
 - **UA 必须是 `WorkBuddy/<产品版本> CLI/<命令行版本>`**，网关从安装目录的 `cli/product.json`（`genieVersion`）与 `cli/package.json`（`version`）自动拼，可用 `WB_UPSTREAM_UA` 覆盖。缺 `CLI/` 段上游只下发 39 个模型（带上 60 个），格式错报 12403；版本号具体值上游不校验，只校验形状。UA 在进程启动时探测一次并固定。
 - **上游与本地取并集，不是替换**。上游只列「该账号当前可售」的模型，`hunyuan-image-v3.0`、`kling-v3-t2v/i2v` 只有本地有；同 id 用上游字段，本地独有条目保留并标 `source`。非默认站点**不混入国内本地 product.json 模型**。
-- **还有一层手工登记（`KNOWN_UNLISTED_MODELS`）**。`hy-image-3.5` 直调 200 正常出图（1024×1024 计 5.77 credit），但上游与本地配置都不列它；登记表优先级最低、只补缺，`source` 标「手工登记（上游未列出）」。新增条目前必须先用 `node tmp/probe-image-route.mjs <model>` 实测 200。
+- **还有一层手工登记（`KNOWN_UNLISTED_MODELS`）**。`hy-image-3.5` 直调 200 正常出图（1024×1024 计 5.77 credit）；2026-11 时上游与本地配置都不列它，2026-12 起 intl 站点 `/v3/config` 已下发（带 `text-to-image` + `image-to-image`），cn 站点仍靠手工登记补缺。登记表优先级最低、只补缺，`source` 标「手工登记（上游未列出）」。新增条目前必须先用 `node tmp/probe-image-route.mjs <model>` 实测 200。
 
 目录跟随当前账号站点：`ProductCatalog` 用 `store.current().site` 判站点，`#requestConfig(account)` 用 `account.baseUrl`，`candidates(store, siteId)` **限定同站点账号轮换**（国际账号失败绝不回退国内账号），缓存按站点隔离，`get()` / `#syncSite()` 检测漂移即时换缓存，`activate` 切账号后主动 `refresh({force:true})`。`catalogSource` / `meta()` 带 `site` 字段供排查「为什么看不到某模型」。刷新失败不清空目录，保留上一份可用结果并退避 5 分钟；`POST /api/catalog/refresh` 可立即生效，不用重启。
 

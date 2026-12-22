@@ -146,5 +146,33 @@ export function createUpstreamClient(cfg = {}) {
     };
   }
 
-  return { base, defaultTimeoutMs, postJson };
+  /**
+   * POST 并返回原始文本（用于 SSE 流式接口，如 /v2/images/edits 的多轮 messages）。
+   * 非 2xx 仍按业务错误归一化，成功时由调用方按 SSE 解析。
+   */
+  async function postText(path, body, account, { timeoutMs, signal } = {}) {
+    const host = upstreamBase(account, base);
+    const res = await fetch(`${host}${path}`, {
+      method: 'POST',
+      headers: bearerHeaders(account, { session: true }),
+      body: JSON.stringify(body ?? {}),
+      signal: signal || AbortSignal.timeout(timeoutMs || defaultTimeoutMs),
+    });
+
+    const text = await res.text();
+    if (!res.ok) {
+      let json = null;
+      try { json = JSON.parse(text); } catch {}
+      throw upstreamError({
+        httpStatus: res.status,
+        code: json?.code,
+        msg: json?.msg || json?.message || text.slice(0, 200),
+        requestId: json?.requestId || json?.request_id,
+        path,
+      });
+    }
+    return { status: res.status, text, contentType: res.headers.get('content-type') || '' };
+  }
+
+  return { base, defaultTimeoutMs, postJson, postText };
 }

@@ -1208,10 +1208,16 @@ async function runGeneration(req, body, isEdit) {
 
     const payload = {
       created: Math.floor(started / 1000),
-      data: result.images.map((img) => (img.b64_json ? { b64_json: img.b64_json } : { url: img.url })),
+      data: result.images.map((img) => (img.b64_json
+        ? { b64_json: img.b64_json }
+        : { url: img.url, ...(img.width ? { width: img.width } : {}), ...(img.height ? { height: img.height } : {}) })),
     };
     if (typeof result.credit === 'number') payload.usage = { credit: result.credit };
+    else if (result.usage) payload.usage = result.usage;
     if (result.requestId) payload.request_id = result.requestId;
+    if (result.upstreamModel) payload.upstream_model = result.upstreamModel;
+    if (result.upstreamRound !== null && result.upstreamRound !== undefined) payload.upstream_round = result.upstreamRound;
+    if (result.assembledHistory) payload.assembled_history = result.assembledHistory;
     if (warnings.length) payload.warnings = warnings;
     return payload;
   } catch (e) {
@@ -1222,6 +1228,14 @@ async function runGeneration(req, body, isEdit) {
 }
 
 function normalizeBody(body) {
+  let seed;
+  if (body.seed !== undefined && body.seed !== null && body.seed !== '') {
+    seed = Number(body.seed);
+    if (!Number.isInteger(seed) || seed < 0 || seed > 2147483647) {
+      // 上游 EditImageRequest.seed 是 int32
+      throw httpError(400, 'seed 必须是 0～2147483647 的整数');
+    }
+  }
   return {
     prompt: typeof body.prompt === 'string' ? body.prompt : '',
     n: body.n ? Number(body.n) : undefined,
@@ -1235,6 +1249,15 @@ function normalizeBody(body) {
     input_fidelity: body.input_fidelity || undefined,
     model: body.model || undefined,
     images: body.images || [],
+    image_url: Array.isArray(body.image_url) ? body.image_url
+      : typeof body.image_url === 'string' ? [body.image_url] : undefined,
+    mask: typeof body.mask === 'string' ? body.mask : undefined,
+    seed,
+    use_search_tool: body.use_search_tool,
+    user: body.user || undefined,
+    resolution: body.resolution || undefined,
+    extra_parameters: body.extra_parameters && typeof body.extra_parameters === 'object' ? body.extra_parameters : undefined,
+    messages: Array.isArray(body.messages) ? body.messages : undefined,
   };
 }
 
@@ -1340,6 +1363,11 @@ async function readMultipart(req) {
   const out = { images: [] };
   for (const [key, value] of form.entries()) {
     if (typeof value === 'string') { out[key] = value; continue; }
+    if (key === 'mask' && !out.mask) {
+      const buf = Buffer.from(await value.arrayBuffer());
+      out.mask = `data:${value.type || 'image/png'};base64,${buf.toString('base64')}`;
+      continue;
+    }
     if (key.startsWith('image')) {
       const buf = Buffer.from(await value.arrayBuffer());
       out.images.push(`data:${value.type || 'image/png'};base64,${buf.toString('base64')}`);
@@ -1794,6 +1822,13 @@ const MCP_TOOLS = [
         size: { type: 'string', description: 'e.g. 1024x1024' },
         aspect_ratio: { type: 'string', enum: ['1:1', '3:4', '4:3', '9:16', '16:9', '2:3', '3:2', '4:5', '5:4', '21:9', '9:21'], description: 'Pixel size is derived from the ratio when size is omitted; any W:H within upstream limits (512-2048 per side, area <= 1024x1024) is computed on the fly.' },
         n: { type: 'integer', minimum: 1, maximum: 4 },
+        footnote: { type: 'string', description: 'Custom watermark, max 16 Unicode chars.' },
+        revise: { type: 'boolean', description: 'Let upstream rewrite the prompt.' },
+        use_search_tool: { type: 'boolean', description: 'Enable upstream search enhancement.' },
+        quality: { type: 'string' },
+        style: { type: 'string' },
+        background: { type: 'string' },
+        user: { type: 'string' },
         model: { type: 'string', description: 'Override the gateway default model.' },
         account: { type: 'string', description: 'Optional account id or label; defaults to the active account.' },
       },
@@ -1812,6 +1847,14 @@ const MCP_TOOLS = [
         image_url: { type: 'string', description: 'HTTP(S) URL of the source image.' },
         size: { type: 'string' },
         aspect_ratio: { type: 'string', enum: ['1:1', '3:4', '4:3', '9:16', '16:9', '2:3', '3:2', '4:5', '5:4', '21:9', '9:21'], description: 'Pixel size is derived from the ratio when size is omitted; any W:H within upstream limits (512-2048 per side, area <= 1024x1024) is computed on the fly.' },
+        mask_path: { type: 'string', description: 'Local file path of the mask image.' },
+        mask: { type: 'string', description: 'Mask image as a data URI or public HTTP(S) URL.' },
+        seed: { type: 'integer', minimum: 0, maximum: 2147483647 },
+        input_fidelity: { type: 'string' },
+        footnote: { type: 'string' },
+        revise: { type: 'boolean' },
+        use_search_tool: { type: 'boolean' },
+        user: { type: 'string' },
         model: { type: 'string' },
         account: { type: 'string' },
       },
@@ -2156,6 +2199,8 @@ async function mcpToolCall(name, args) {
     if (!body.prompt) throw new Error('prompt 不能为空');
 
     if (name === 'edit_image') {
+      // MCP 的 image_url 表示源图地址，与 HTTP 接口里「额外参考图 URL 数组」同名不同义，先清掉
+      body.image_url = undefined;
       if (args.image_path) {
         body.images.push(await fileToDataUri(args.image_path));
       } else if (args.image_url) {
@@ -2164,6 +2209,8 @@ async function mcpToolCall(name, args) {
         const mime = r.headers.get('content-type') || 'image/png';
         body.images.push(`data:${mime};base64,${Buffer.from(await r.arrayBuffer()).toString('base64')}`);
       } else throw new Error('edit_image 需要 image_path 或 image_url');
+      if (args.mask_path) body.mask = await fileToDataUri(args.mask_path);
+      else if (args.mask && String(args.mask).startsWith('/')) body.mask = await fileToDataUri(args.mask);
     }
 
     const fakeReq = { headers: args.account ? { 'x-account': args.account } : {} };
@@ -2328,7 +2375,7 @@ const server = http.createServer(async (req, res) => {
           throw httpError(400, '账号池已通过 ACCOUNT_POOL=0 关闭，无法切换调用策略；请先在 .env 中开启并重启');
         }
         const body = await readJson(req).catch(() => ({}));
-        const view = pool.updateSettings({ mode: body.mode, accountId: body.accountId });
+        const view = await pool.updateSettings({ mode: body.mode, order: body.order, accountId: body.accountId });
         return sendJson(res, 200, { ok: true, pool: view });
       }
       if (method === 'GET' && path === '/api/logs') return sendJson(res, 200, { logs: logger.recent(120) });
@@ -2575,7 +2622,9 @@ const server = http.createServer(async (req, res) => {
         const sp = new URL(req.url, 'http://x').searchParams;
         const days = Number(sp.get('days') || CONFIG.creditsExpiryDays);
         const force = sp.get('refresh') === '1';
-        return sendJson(res, 200, await credits.expiring({ days, force }));
+        const expiring = await credits.expiring({ days, force });
+        pool.noteExpiry(expiring);
+        return sendJson(res, 200, expiring);
       }
 
       /* ---------- 签到领积分 ---------- */
@@ -2861,8 +2910,11 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && (path === '/v1/images/generations' || path === '/v1/images/edits')) {
       requireAuth(req);
       const isEdit = path.endsWith('/edits');
-      const input = isEdit ? await readMultipart(req) : await readJson(req);
+      // /v1/images/edits 同时接受 multipart（传文件）与 JSON（传 data URI / URL / messages）
+      const isJson = String(req.headers['content-type'] || '').includes('application/json');
+      const input = isEdit && !isJson ? await readMultipart(req) : await readJson(req);
       const body = normalizeBody(input);
+      if (!isEdit && body.messages) throw httpError(400, 'messages 多轮编辑仅支持 /v1/images/edits');
       if (!body.prompt && !isEdit) throw httpError(400, 'prompt 不能为空');
       const payload = await runGeneration(req, body, isEdit);
       return sendJson(res, 200, payload, { 'Access-Control-Allow-Origin': '*' });
@@ -3039,6 +3091,7 @@ async function expirySweep() {
   if (!hasAccounts) return;
   try {
     const r = await credits.expiring({ days: CONFIG.creditsExpiryDays });
+    pool.noteExpiry(r);
     if (!r.count) {
       lastExpirySignature = '';
       return;
@@ -3086,7 +3139,7 @@ server.listen(CONFIG.port, CONFIG.host, () => {
     const ps = pool.status();
     if (ps.enabled && ps.effectiveMode === 'sticky') {
       const stuck = Object.values(ps.stickyAccounts || {}).map((a) => `「${a.label}」(${a.site})`).join('、');
-      logger.info(`账号池策略：粘性账号（每站点固定账号，失败才切换）${stuck ? ` 当前：${stuck}` : ' 等待首次请求选定'}`);
+      logger.info(`账号池策略：粘性账号（排序：${ps.orderLabel}，失败才切换）${stuck ? ` 当前：${stuck}` : ' 等待首次请求选定'}`);
       // 「当前账号」跟随实际调用账号：启动时若与粘性账号不一致就对齐，
       // 避免界面显示「当前」与实际调用/模型目录站点分裂（默认站点优先）。
       const preferred = ps.stickyAccounts?.[PRODUCT_CATALOG.getSiteId()] || Object.values(ps.stickyAccounts || {})[0];
@@ -3100,8 +3153,9 @@ server.listen(CONFIG.port, CONFIG.host, () => {
       }
     } else if (ps.enabled && ps.effectiveMode !== 'pool') {
       const modeText = ps.effectiveMode === 'single' ? '仅使用指定账号' : '优先消耗指定账号';
-      logger.info(`账号池策略：${modeText}「${ps.accountLabel}」（站点 ${ps.accountSite}），其它站点仍用粘性账号`);
+      logger.info(`账号池策略：${modeText}「${ps.accountLabel}」（站点 ${ps.accountSite}），其它站点仍用粘性账号（排序：${ps.orderLabel}）`);
     }
+    if (ps.enabled && ps.order !== 'list') setTimeout(() => { pool.warm().catch(() => {}); }, 2000).unref?.();
   } else if (CONFIG.provider === 'workbuddy') {
     logger.warn('还没有任何账号，请打开控制台导入登录态');
   }

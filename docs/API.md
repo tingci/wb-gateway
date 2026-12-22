@@ -114,6 +114,10 @@ X-Account: <账号名或 id>
 
 ## 2. 图像
 
+> 本节参数均按 WorkBuddy 登录态上游（`/v2/images/generations`、`/v2/images/edits`）的真实 Go struct 字段核对过。
+> 可运行的逐参数示例与自检脚本见 [`scripts/example-image-ext.mjs`](../scripts/example-image-ext.mjs)
+> （`node scripts/example-image-ext.mjs [用例名...]`）。
+
 ### 2.1 生成图像
 
 ```http
@@ -124,17 +128,20 @@ Authorization: Bearer <key>
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `prompt` | string | 是 | 提示词，空则 `400` |
+| `prompt` | string | 是 | 提示词，空则 `400`；`messages` 不能用于本接口 |
 | `model` | string | 否 | 缺省用 `DEFAULT_IMAGE_MODEL`；受 `ALLOWED_MODELS` 白名单约束 |
 | `n` | number | 否 | 生成张数 |
 | `size` | string | 否 | `1024x1024` 这类像素尺寸，**优先级高于 `aspect_ratio`** |
 | `aspect_ratio` | string | 否 | `3:4` / `16:9` / `9x16` / `3/4` 均可，网关换算成合法像素尺寸 |
 | `quality` | string | 否 | 透传上游 |
 | `style` | string | 否 | 透传上游 |
-| `background` | string | 否 | 透传上游 |
-| `footnote` | string | 否 | 透传上游 |
-| `revise` | bool | 否 | 透传上游 |
-| `input_fidelity` | string | 否 | 透传上游 |
+| `background` | string | 否 | 透传上游（**不产生透明底**，见 2.5） |
+| `footnote` | string | 否 | 图片右下角自定义水印，上游限 16 个 Unicode 字符 |
+| `revise` | bool | 否 | 是否让上游改写提示词；网关转 `{value:<bool>}` |
+| `use_search_tool` | bool | 否 | 外部搜索增强开关；网关转 `{value:<bool>}` |
+| `user` | string | 否 | 终端用户标识，透传上游 |
+| `resolution` | string | 否 | 写入 `extra_parameters.resolution`；当前 `hy-image-3.5` 支持列表为空，传了会 `400` |
+| `extra_parameters` | object | 否 | 仅识别 `aspect_ratio` / `resolution` 两个子字段；同 `resolution` 注意事项 |
 
 响应：
 
@@ -156,33 +163,130 @@ Authorization: Bearer <key>
 curl http://127.0.0.1:8787/v1/images/generations \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-local-dev" \
-  -d '{"model":"hunyuan-image-v3.0","prompt":"雨夜霓虹街道，电影感","size":"1024x1024"}'
+  -d '{
+    "model": "intl/hy-image-3.5",
+    "prompt": "一只戴红围巾的橘猫，简洁背景",
+    "size": "512x512",
+    "footnote": "WB-TEST",
+    "revise": true,
+    "use_search_tool": false,
+    "user": "demo-user"
+  }'
 ```
 
 ### 2.2 改图 / 图像编辑
 
 ```http
 POST /v1/images/edits
-Content-Type: multipart/form-data
+Content-Type: multipart/form-data   # 或 application/json
 ```
+
+同时支持两种请求体：
+
+- **multipart**：适合直接传本地文件；文本字段与文件字段混在同一个表单里，文本项按字段名直接写进请求体（不是 JSON 字符串）。
+- **JSON**：适合传 data URI / 公网 URL 参考图，以及 2.3 节的 `messages` 多轮编辑。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `prompt` | text | 编辑指令 |
-| `model` | text | 缺省用 `DEFAULT_IMAGE_MODEL`；需要支持 `image-to-image` 的模型 |
-| `size` / `aspect_ratio` / `quality` … | text | 同生成接口 |
-| `image`、`image2`… | file | **字段名以 `image` 开头都会被收进 `images[]`**，转成 data URI 后交上游；可传多张 |
+| `prompt` | string | 编辑指令；多轮 `messages` 模式下可省略 |
+| `model` | string | 缺省用 `DEFAULT_IMAGE_MODEL`；需要支持 `image-to-image` 的模型 |
+| `size` / `aspect_ratio` / `quality` / `style` / `background` / `footnote` / `revise` / `use_search_tool` / `user` / `resolution` / `extra_parameters` | 同上 | 同 2.1 |
+| `image`、`image2`… | multipart file | **字段名以 `image` 开头都会被收进 `images[]`**，转成 data URI 后交上游；可传多张；上游类型为 `[]string`，单图同样以数组发送 |
+| `images` | JSON array[string] | 同上，JSON 模式下的参考图 data URI / 公网 URL 数组 |
+| `image_url` | array[string] / string | 参考图 URL 数组（data URI 或公网 http(s) 直链）；与 `images` 可同时使用。**注意：MCP 工具 `edit_image` 的 `image_url` 是单张源图地址，语义不同** |
+| `mask` | string / multipart file | 蒙版图；multipart 文件字段 `mask` 会自动转 data URI；文本值可传 data URI 或公网 URL |
+| `seed` | int | 随机种子，范围 `0～2147483647`（上游 `int32`），越界返回 `400` |
+| `input_fidelity` | string | 输入保真度，透传上游 |
+| `messages` | array[object] | 多轮编辑消息，见 2.3；**仅 JSON 模式、仅 cn 站点账号** |
+
+multipart 单图改图（含扩展参数）：
 
 ```bash
 curl http://127.0.0.1:8787/v1/images/edits \
   -H "Authorization: Bearer sk-local-dev" \
-  -F "prompt=把背景换成雪山" \
-  -F "image=@./input.png"
+  -F "prompt=把图中主体改成一只红苹果" \
+  -F "image=@./input.png" \
+  -F "model=intl/hy-image-3.5" \
+  -F "seed=42" \
+  -F "footnote=EDIT-42" \
+  -F "input_fidelity=high"
 ```
 
-> 文本字段与文件字段混在同一个 multipart 里；文本项按字段名直接写进请求体，不是 JSON 字符串。
+JSON 参考图改图：
 
-### 2.3 尺寸与比例规则
+```bash
+curl http://127.0.0.1:8787/v1/images/edits \
+  -H "Authorization: Bearer sk-local-dev" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "intl/hy-image-3.5",
+    "prompt": "把图中主体改成一只蓝杯子",
+    "image_url": ["data:image/png;base64,..."],
+    "size": "512x512",
+    "seed": 7
+  }'
+```
+
+### 2.3 多轮编辑（`messages` + `assembled_history`）
+
+WorkBuddy 上游的 `/v2/images/edits` 在 `stream=true` 时支持 Chat/Messages 多轮协议。网关**在内部消费 SSE 并以标准 JSON 返回**，下游无需解析事件流：
+
+- 必须用 `model:"cn/<模型>"` 或 `X-Account` 指定 **cn 站点账号**；国际版 `maas` 后端返回 `11103 stream=true is not supported by backend [maas]`。
+- 请求一旦带非空 `messages`，网关自动向上游设置 `stream:true`，不要再传 `prompt` / `images`；参考图写在 `messages[].content` 的 `image_url` 项里。
+- `messages[]` 结构：`{role, content:[{type:"text",text}|{type:"image_url",image_url:{url}}], reasoning?, tool_calls?, tool_call_id?}`。
+- 响应额外带 `assembled_history`（数组，3 条典型消息）、`upstream_model`（当前为 `HY-Image-3.5-Preview-4090-Tob-v1.1`）、`upstream_round`、`data[].{url,width,height}`，`usage` 为上游 token 统计（`prompt_tokens`/`completion_tokens`/`total_tokens`），**此路径不返回 `usage.credit`**。
+- 上游偶发返回 `cos-internal` 内网 COS 地址，网关会自动替换为同 bucket 的公网 `cos.<region>.myqcloud.com` 签名地址（含 `assembled_history` 内的图片 URL），下游可直接下载或直接回灌。
+
+**第 1 轮**：
+
+```bash
+curl http://127.0.0.1:8787/v1/images/edits \
+  -H "Authorization: Bearer sk-local-dev" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "cn/hy-image-3.5",
+    "size": "512x512",
+    "messages": [{
+      "role": "user",
+      "content": [
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,..." } },
+        { "type": "text", "text": "画一只红苹果" }
+      ]
+    }]
+  }'
+```
+
+响应（节选）：
+
+```json
+{
+  "created": 1797961809,
+  "data": [{ "url": "http://hunyuan-image-result-tob-...cos.ap-guangzhou.myqcloud.com/...", "width": 512, "height": 512 }],
+  "usage": { "prompt_tokens": 340, "completion_tokens": 757, "total_tokens": 1097 },
+  "request_id": "7b103cd10efa258d063953e9438e09d3",
+  "upstream_model": "HY-Image-3.5-Preview-4090-Tob-v1.1",
+  "upstream_round": 0,
+  "assembled_history": [ { "role": "assistant", "reasoning": "...", "tool_calls": [...] }, ... ]
+}
+```
+
+**第 2 轮**：把「原始 messages + 上一轮 `assembled_history` + 新的 user 消息」按时间顺序拼好再发一次：
+
+```json
+{
+  "model": "cn/hy-image-3.5",
+  "size": "512x512",
+  "messages": [
+    { "role": "user", "content": [ { "type": "text", "text": "画一只红苹果" } ] },
+    "...上一轮 assembled_history 原样展开（3 条）...",
+    { "role": "user", "content": [ { "type": "text", "text": "把苹果换成梨" } ] }
+  ]
+}
+```
+
+> 多轮上下文必须回灌 `assembled_history`（含 `reasoning`、`tool_calls`、`tool_call_id`、`is_generate`），只把上一轮最终图片当新参考图发会丢失多轮编辑上下文。
+
+### 2.4 尺寸与比例规则
 
 上游图像接口只认 `size`，没有"比例"概念。网关的处理顺序：
 
@@ -199,13 +303,28 @@ curl http://127.0.0.1:8787/v1/images/edits \
 
 3. 表外比例按约束现算：宽高均落在 `[512, 2048]`、面积不超过 `1024×1024`、边长按 16 对齐。比例误差超过 2% 时返回 `warnings` 说明实际尺寸。
 
-> 都不给就完全不带 `size`，由上游取默认值。
+> 都不给就完全不带 `size`，由上游取默认值。`extra_parameters.aspect_ratio` / `resolution` 是上游原生字段，当前 `hy-image-3.5` 路由的支持列表为空，请使用 `size` / `aspect_ratio`。
 
-### 2.4 常见错误
+### 2.5 能力边界（Hy Image 3.5 文章功能对照）
+
+| 公众号文章所述能力 | 本网关（WorkBuddy 登录态） | 说明 |
+|---|---|---|
+| 文生图 | ✅ | `/v1/images/generations` |
+| 图生图 / 多轮编辑 | ✅ | `/v1/images/edits` 单轮；`messages` + `assembled_history` 多轮（cn 站点，走 3.5-Preview 后端） |
+| 视觉指代（框选/涂鸦/箭头改图） | ⚠️ 间接 | 上游 `single_local_edit` 不需要坐标/蒙版，模型结合图文定位；`mask` 字段已透传，实测可接收，但无坐标/标注图专用协议 |
+| 透明图 / Alpha 通道、抠图 | ❌ | `generation_mode:"transparent_normal"` / `"transparent_local_edit"` 不在 WorkBuddy 上游 struct 中；`hunyuan-image-alpha(-edit)` 及 `background:"transparent"` 实测均只返回 RGB 白底 PNG |
+| 组图（统一风格一次一套） | ❌ | `generation_mode:"multi"` / `allow_auto_multi` 不在上游 struct 中；实测始终返回 1 张 |
+| 深度图 / 法线图、2.5D 互动 | ❌ | 腾讯云 TokenHub 官方 API 亦无对应生成参数，属 Agent 多步拆解与前端渲染 |
+
+如需透明图与组图，必须改用腾讯云 TokenHub 官方接口（`https://tokenhub.tencentmaas.com/v1/wand/hunyuan-image/generation`，`model:"hy-image-v3.5"`，需独立的 `TOKENHUB_API_KEY`，WorkBuddy 登录态不能用于该接口）。
+
+### 2.6 常见错误
 
 | 状态 | type | 原因 |
 |---|---|---|
-| 400 | `invalid_request_error` | `prompt` 为空；`model` 不在 `ALLOWED_MODELS` 白名单 |
+| 400 | `invalid_request_error` | `prompt` 为空；`model` 不在 `ALLOWED_MODELS` 白名单；`seed` 越界；`messages` 用于 `/v1/images/generations` |
+| 400 | `invalid_request_error` | `upstream_code:11103` + `stream=true is not supported by backend [maas]`：多轮编辑需切 cn 站点账号 |
+| 400 | `invalid_request_error` | `upstream_code:14401` + `not in supported list: []`：`extra_parameters` 传入当前模型不支持的项 |
 | 401 | `auth_error` | 未带密钥 / 密钥错误；或 `code:"NO_ACCOUNT"` 表示还没导入账号 |
 | 401 | `auth_error` | `code:"AUTH_EXPIRED"` + `relogin:true`，登录态失效需重新导入 |
 | 502 | `upstream_error` | 上游拒绝；看 `upstream_code` 定位 |
@@ -430,7 +549,7 @@ OpenAI 的 Model 对象只有 `id`/`object`/`created`/`owned_by`，**规范本�
 
 `KNOWN_UNLISTED_MODELS` 收录的是**服务端已开通但两处目录都不列**的 id，目前只有 `hy-image-3.5`（`hy-image-3.5-preview` 不存在，请求返回 HTTP 400 / `code:14401`）。这类条目在 `/api/models` 的 `source` 里显示为 `手工登记（上游未列出）`。
 
-图像类实到 4 条：`hunyuan-image-v3.0`、`hunyuan-image-alpha`、`hunyuan-image-alpha-edit`、`hy-image-3.5`。
+图像类以当前目录为准：cn 站点有 `hunyuan-image-alpha`、`hunyuan-image-alpha-edit`（上游下发）与 `hy-image-3.5`（手工登记），intl 站点有 `hy-image-3.5`（上游下发，带 `text-to-image` + `image-to-image` 标签）；合并视图里后者表现为 `cn/hy-image-3.5` 与 `intl/hy-image-3.5`。
 
 ### 5.2 列出模型（控制台视图）
 
@@ -492,11 +611,12 @@ POST /api/catalog/refresh
 **账号池（粘性复用与故障切换）**：同一站点有多个账号时，请求不再要求人工切换/传 `X-Account`：
 
 - 默认 `ACCOUNT_POOL=1`：每个站点自动选定一个账号后持续复用，优先跳过 `expired`、冷却中或余额缓存显示已用尽的账号；某账号因鉴权失效、额度不足、限流或未开通该模型失败时，才切换到同站点下一账号（默认冷却 `POOL_COOLDOWN_SEC=60` 秒）并继续粘住。逐请求轮询会造成上游 prompt cache 失效，已不再提供。
-- **控制台调用策略（热生效）**：在控制台「账号」卡片顶部选择「粘性账号 / 优先消耗所选账号 / 仅使用所选账号」，或调用 `GET/POST /api/pool`（见 8.3）。策略存 `data/pool.json`，切换只影响之后的新请求。
+- **控制台调用策略（热生效）**：在控制台「账号」卡片顶部选择「粘性账号 / 优先消耗所选账号 / 仅使用所选账号」以及「自动选号排序」，或调用 `GET/POST /api/pool`（见 8.3）。策略存 `data/pool.json`，切换只影响之后的新请求。
   - `sticky`（默认）：每个站点自动选定一个账号后持续复用，不做逐请求轮询；仅在该账号额度耗尽/受限、被冷却或调用失败时才切换到下一个并继续粘住。粘住的账号按站点写入 `data/pool.json` 的 `sticky` 字段，重启进程仍保持，适合长会话需要稳定命中上游 prompt cache 的场景。同一请求内的失败重试与下一请求选中的账号相同。控制台在 sticky 模式下按站点展示：每个站点的粘性账号显示「调用中」且其「设为当前」置灰，其它账号点「设为当前」即替换该站点粘性账号。
   - `prefer`：所选账号所属站点每次优先尝试它；额度耗尽/受限或失败时自动回落到同站点其它账号。
   - `single`：所选账号所属站点只调用它，不轮换、失败不切号（适合专注消耗该账号积分）。
   - `prefer` / `single` 需要 `accountId`；`sticky` 不需要（传也会被忽略）。旧值 `pool` 作为兼容别名静默迁移到 `sticky`。
+  - **自动选号排序 `order`**：`list`（默认，列表顺序）/ `credits`（积分多优先）/ `expiring`（即将过期优先）/ `smart`（过期优先+余额兜底，推荐）。决定 sticky 首次挑哪个账号与失败后的切换顺序，详见 8.3。
 - `X-Account` 显式指定时只使用该账号，不轮询、不切换（人工覆盖永远优先于控制台策略）。
 - `ACCOUNT_POOL=0` 关闭：退回旧行为，只使用 `X-Account` 或当前账号，控制台策略停用。
 - 视频任务会记住提交时的账号（`taskId → account`），后续不带 `X-Account` 轮询仍回到同一账号。
@@ -860,11 +980,11 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
   "ok": true,
   "version": "2.7.0",
   "provider": "workbuddy",
-  "model": "hunyuan-image-v3.0",
+  "model": "hy-image-3.5",
   "uptimeSec": 1284,
   "listen": "http://127.0.0.1:8787",
   "endpoints": { "images": "/v1/images/generations", "videos": "/v1/videos/generations", "chat": "/v1/chat/completions", "models": "/v1/models", "mcp": "/mcp", "uploads": "/api/uploads", "ui": "/" },
-  "models": { "image": "hunyuan-image-v3.0", "video": "kling-video-v3", "chat": "fast-model" },
+  "models": { "image": "hy-image-3.5", "video": "kling-video-v3", "chat": "fast-model" },
   "catalog": { "source": "upstream", "sourceLabel": "上游 /v3/config", "models": 60, "fetchedAt": 1794046970000, "ageSec": 42 },
   "keyProtected": true,
   "accounts": { "total": 1, "expired": 0, "current": { "id": "acc_xxx", "label": "主账号" } },
@@ -898,19 +1018,43 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 
 新增账号后会立即探活，但**探活失败不阻断保存**（token 可能是新的、上游暂时不可达），失败原因放在响应 `warning` 里。
 
-**调用账号策略**（粘性账号 / 指定账号优先或独占；写入 `data/pool.json`，热生效，无需重启）：
+**调用账号策略**（粘性账号 / 指定账号优先或独占 + 自动选号排序；写入 `data/pool.json`，热生效，无需重启）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/pool` | 读取当前策略与运行状态 `{ pool: {...} }`（与 `/api/status` 的 `pool` 字段相同） |
-| POST | `/api/pool` | 设置策略；请求体 `{ mode: "sticky"｜"prefer"｜"single", accountId?: "<账号id或名称>" }`，返回 `{ ok:true, pool:{...} }` |
+| POST | `/api/pool` | 设置策略；请求体 `{ mode?: "sticky"｜"prefer"｜"single", order?: "list"｜"credits"｜"expiring"｜"smart", accountId?: "<账号id或名称>" }`，返回 `{ ok:true, pool:{...} }` |
 
 - `mode=sticky`（默认）：粘性账号；每站点自动选定一个账号持续复用，仅失败/受限/额度耗尽时切到下一个并继续粘住，粘住结果写入 `data/pool.json` 的 `sticky` 字段，重启保持；`accountId` 忽略并清空。旧值 `pool` 作为兼容别名静默映射到 `sticky`。
 - `mode=prefer`：「优先消耗」所选账号；它所属站点每次优先尝试该账号，额度耗尽/受限或失败时自动回落到同站点其它账号。
 - `mode=single`：「仅使用」所选账号；它所属站点只用该账号，不轮换、失败不切号。
 - `prefer` / `single` 只作用于所选账号所属站点，其它站点仍用粘性账号；`sticky` 作用于所有站点；`X-Account` 请求头优先级最高。
-- 错误：模式非法 / `prefer`｜`single` 未选账号 `400`；账号不存在 `404`；`ACCOUNT_POOL=0` 时 `400`。
-- `pool` 状态字段含 `enabled`、`mode`、`accountId`、`accountLabel`、`accountSite`、`missing`（`prefer`｜`single` 所选账号已被删除，自动回落号池）、`effectiveMode`、`stickyAccounts`（各站点当前粘住的账号）、`cursors`、`cooling`。
+
+**`order` 自动选号排序**（决定 sticky 首次挑哪个账号、以及失败后按顺序切到哪个）：
+
+| 取值 | 名称 | 规则 |
+|---|---|---|
+| `list` | 列表顺序（默认，兼容旧行为） | 按 `accounts.json` 顺序（创建时间升序）挑第一个健康账号 |
+| `credits` | 积分多优先 | 按剩余积分降序；无余额缓存的账号排在有缓存的后面 |
+| `expiring` | 即将过期优先 | 按 30 天内积分最早到期时间升序，同档按剩余积分降序；无到期数据的排后 |
+| `smart` | 过期优先+余额兜底（推荐） | 优先消耗「30 天内到期且剩余 ≥ 100 credit」的账号（按到期时间升序）；尾量与无到期数据的账号靠后，兼顾不浪费积分与少切号 |
+
+- 排序只读取 `CreditsService` 缓存与 30 天到期索引（5 分钟刷新一次，切换排序时立即预热），**不会在每次请求前额外打计费接口**；若缓存尚空则退化为列表顺序。
+- 切换 `order` 会清空当前粘性账号，让新排序立即生效（下一次请求按新顺序选定并粘住）；`mode` / `accountId` 不变时不清。
+- 错误：模式或排序非法 / `prefer`｜`single` 未选账号 `400`；账号不存在 `404`；`ACCOUNT_POOL=0` 时 `400`。
+- `pool` 状态字段含 `enabled`、`mode`、`order`、`orderLabel`、`orders`、`expiryIndexAt`、`expiryIndexSize`、`accountId`、`accountLabel`、`accountSite`、`missing`（`prefer`｜`single` 所选账号已被删除，自动回落号池）、`effectiveMode`、`stickyAccounts`（各站点当前粘住的账号）、`cursors`、`cooling`。
+
+示例：切到「过期优先+余额兜底」并查看当前各站点粘住的账号：
+
+```bash
+curl -X POST http://127.0.0.1:8787/api/pool \
+  -H "Authorization: Bearer <GATEWAY_API_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"sticky","order":"smart"}'
+
+curl http://127.0.0.1:8787/api/pool \
+  -H "Authorization: Bearer <GATEWAY_API_KEY>"
+```
 
 ### 8.4 积分
 
@@ -1145,7 +1289,7 @@ UGUU_TIMEOUT_MS=120000                # 单次上游请求超时
 | POST | `/api/catalog/refresh` | 刷新模型目录 |
 | GET | `/api/api-config` | API 接入信息（`?reveal=1` 显示明文密钥） |
 | GET | `/api/mcp-config` | MCP 配置 |
-| GET/POST | `/api/pool` | 查看 / 切换调用账号策略（粘性账号 / 优先消耗 / 仅使用指定账号） |
+| GET/POST | `/api/pool` | 查看 / 切换调用账号策略（粘性账号 / 优先消耗 / 仅使用指定账号 + 自动选号排序） |
 | GET/POST | `/api/accounts` | 列出 / 新增账号 |
 | PATCH/DELETE | `/api/accounts/{id}` | 更新 / 删除账号 |
 | POST | `/api/accounts/{id}/activate` | 切换当前账号；sticky 下同时设为该站点粘性账号 |

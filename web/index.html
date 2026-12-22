@@ -132,9 +132,10 @@
   .pool-panel{border:1px solid var(--border);background:#FBFBF8;border-radius:10px;padding:11px 12px;margin-bottom:14px}
   .pool-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
   .pool-title{font-size:12.5px;font-weight:500}
-  .pool-modes{display:flex;gap:6px 16px;flex-wrap:wrap;margin-bottom:9px}
-  .pool-modes label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12.5px;color:var(--text);cursor:pointer}
-  .pool-modes input[type=radio]{width:auto;margin:0;accent-color:var(--blue)}
+  .pool-modes,.pool-orders{display:flex;gap:6px 16px;flex-wrap:wrap;margin-bottom:9px}
+  .pool-orders{margin-bottom:10px;padding-top:8px;border-top:1px dashed var(--border)}
+  .pool-modes label,.pool-orders label{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12.5px;color:var(--text);cursor:pointer}
+  .pool-modes input[type=radio],.pool-orders input[type=radio]{width:auto;margin:0;accent-color:var(--blue)}
   .pool-pick{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .pool-pick select{flex:1 1 280px;min-width:0;padding:6px 8px;font-size:12.5px}
   .pool-pick button{flex:none;white-space:nowrap}
@@ -307,11 +308,17 @@
           <label><input type="radio" name="poolMode" value="prefer" /> 优先消耗所选账号</label>
           <label><input type="radio" name="poolMode" value="single" /> 仅使用所选账号</label>
         </div>
+        <div class="pool-orders" role="radiogroup" aria-label="自动选号排序">
+          <label><input type="radio" name="poolOrder" value="list" checked /> 列表顺序</label>
+          <label><input type="radio" name="poolOrder" value="credits" /> 积分多优先</label>
+          <label><input type="radio" name="poolOrder" value="expiring" /> 即将过期优先</label>
+          <label><input type="radio" name="poolOrder" value="smart" /> 过期优先+余额兜底（推荐）</label>
+        </div>
         <div class="pool-pick">
           <select id="poolAccount" aria-label="指定账号"><option value="">加载账号中…</option></select>
           <button class="primary" id="btnPoolApply">应用策略</button>
         </div>
-        <div class="pool-hint" id="poolHint">默认粘性账号：每个站点自动选定一个账号持续复用，失败才切换；需要专门消耗某个账号积分时选「优先消耗」或「仅使用」。</div>
+        <div class="pool-hint" id="poolHint">默认粘性账号：每个站点自动选定一个账号持续复用，失败才切换；「自动选号排序」决定按什么顺序挑第一个账号及失败后的下一个。</div>
       </div>
       <table>
         <thead><tr><th style="width:23%">名称</th><th style="width:8%">状态</th><th style="width:14%">积分</th><th style="width:13%">到期时间</th><th style="width:11%">最后成功</th><th>操作</th></tr></thead>
@@ -608,11 +615,23 @@ function selectedPoolMode() {
   return document.querySelector('input[name="poolMode"]:checked')?.value || 'sticky';
 }
 
+function selectedPoolOrder() {
+  return document.querySelector('input[name="poolOrder"]:checked')?.value || 'list';
+}
+
+const ORDER_HINTS = {
+  list: '<b>列表顺序</b>：按账号列表（创建时间升序）挑第一个健康账号，与旧行为一致。',
+  credits: '<b>积分多优先</b>：按剩余积分从多到少挑账号并粘住；积分不足或失败后切下一个。',
+  expiring: '<b>即将过期优先</b>：按 30 天内积分最早到期时间升序挑账号（同档按积分多优先），避免积分过期浪费。',
+  smart: '<b>过期优先+余额兜底（推荐）</b>：优先消耗「30 天内到期且剩余 ≥ 100 credit」的账号，按到期时间升序；尾量与无到期数据的账号靠后，兼顾不浪费与少切号。',
+};
+
 function renderPoolPanel(st, accounts) {
   poolCtx = { st, accounts };
   const pool = st?.pool || {};
   const enabled = pool.enabled !== false && st?.config?.accountPool !== false;
   const mode = ['sticky', 'prefer', 'single'].includes(pool.mode) ? pool.mode : 'sticky';
+  const order = ['list', 'credits', 'expiring', 'smart'].includes(pool.order) ? pool.order : 'list';
   const sel = $('poolAccount');
 
   // 只有账号出现/删除/改名/状态变化才重建下拉，避免 5s 轮询把正在展开的下拉关掉
@@ -632,11 +651,13 @@ function renderPoolPanel(st, accounts) {
 
   if (!poolDirty) {
     for (const r of document.querySelectorAll('input[name="poolMode"]')) r.checked = r.value === mode;
+    for (const r of document.querySelectorAll('input[name="poolOrder"]')) r.checked = r.value === order;
   }
   const curMode = poolDirty ? selectedPoolMode() : mode;
+  const curOrder = poolDirty ? selectedPoolOrder() : order;
   const needsPick = curMode === 'prefer' || curMode === 'single';
   sel.disabled = !enabled || !needsPick || !accounts.length;
-  for (const r of document.querySelectorAll('input[name="poolMode"]')) r.disabled = !enabled || !accounts.length;
+  for (const r of document.querySelectorAll('input[name="poolMode"],input[name="poolOrder"]')) r.disabled = !enabled || !accounts.length;
   $('btnPoolApply').disabled = !enabled || !accounts.length || (needsPick && !sel.value);
 
   const badge = $('poolState');
@@ -666,22 +687,24 @@ function renderPoolPanel(st, accounts) {
   } else {
     hint.innerHTML = '<b>粘性账号（默认）</b>：每个站点自动选定一个账号后持续复用，便于上游 prompt cache 稳定命中；仅在该账号额度耗尽/受限或调用失败时才切换并继续粘住。选择结果写入 pool.json，重启后保持。';
   }
-  hint.innerHTML += '<br>请求头 <span class="mono">X-Account</span> 仍可对单个请求临时指定账号，优先级最高；策略切换后立即生效，只影响之后的新请求。';
+  hint.innerHTML += '<br><b>自动选号排序</b>：' + (ORDER_HINTS[curOrder] || ORDER_HINTS.list);
+  hint.innerHTML += '<br>请求头 <span class="mono">X-Account</span> 仍可对单个请求临时指定账号，优先级最高；策略切换后立即生效，会重置粘性账号并按新排序重新选定。';
 }
 
 async function applyPoolSettings() {
   const btn = $('btnPoolApply');
   const mode = selectedPoolMode();
+  const order = selectedPoolOrder();
   const needsPick = mode === 'prefer' || mode === 'single';
   const accountId = needsPick ? $('poolAccount').value : null;
   if (needsPick && !accountId) return toast('请先选择要指定的账号', true);
   btn.disabled = true;
   try {
-    const r = await api('/api/pool', { method: 'POST', body: JSON.stringify({ mode, accountId }) });
+    const r = await api('/api/pool', { method: 'POST', body: JSON.stringify({ mode, order, accountId }) });
     poolDirty = false;
     const p = r.pool || {};
-    toast(p.mode === 'sticky' ? '已切换：粘性账号（失败才切换）'
-      : (p.mode === 'single' ? `已切换：仅使用「${p.accountLabel}」` : `已切换：优先消耗「${p.accountLabel}」`));
+    toast((p.mode === 'sticky' ? '已切换：粘性账号（失败才切换）'
+      : (p.mode === 'single' ? `已切换：仅使用「${p.accountLabel}」` : `已切换：优先消耗「${p.accountLabel}」`)) + ` · 排序：${p.orderLabel || order}`);
     await render();
   } catch (e) {
     btn.disabled = false;
@@ -690,7 +713,7 @@ async function applyPoolSettings() {
 }
 
 document.addEventListener('change', (e) => {
-  if (e.target.matches('input[name="poolMode"]') || e.target.id === 'poolAccount') {
+  if (e.target.matches('input[name="poolMode"],input[name="poolOrder"]') || e.target.id === 'poolAccount') {
     poolDirty = true;
     if (poolCtx) renderPoolPanel(poolCtx.st, poolCtx.accounts);
   }

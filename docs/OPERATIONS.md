@@ -201,6 +201,20 @@ Get-Content logs\gateway-$(Get-Date -Format 'yyyy-MM-dd').log -Tail 50
 | 同一个文件第二次上传仍请求了 uguu | ① 剩余有效期低于 `UPLOAD_REUSE_MIN_SEC`；② 记录被 LRU 淘汰或进程重启；③ 文件字节并不完全相同 | 看响应里的 `cacheHits` 与 `reason`；阈值设为 0 可「未过期就复用」 |
 | `cache.collisions` 大于 0 | SHA-256 相同但大小不同，通常是上游 / 客户端异常 | 查运行日志里的碰撞 warn；旧记录仍在列表可按 id 取，但不再被 hash 命中 |
 | 图像返回 `14402 output image size is not supported` | `size` 超出上游约束（宽高 ∈ `[512,2048]`，乘积 ≤ `1024×1024`） | 不扣费，直接改 `size`；或只传 `aspect_ratio`，让网关按约束现算 |
+| 新加的账号一直不被消耗，总是反复用列表前几个 | 默认选号排序 `order=list` 按 `data/accounts.json` 列表顺序，健康时 sticky 一直复用同一个账号 | 在控制台「账号池」面板把排序改为 `smart`（过期优先+余额兜底），或调用 `POST /api/pool` 传 `{"mode":"sticky","order":"smart"}`。见 §6.1 |
+
+### 6.1 账号池选号顺序（`sticky` + `order`）
+
+`mode=sticky`（唯一默认自动策略）负责「健康就不换号、失败才切下一个并继续粘住」；`order` 是与之正交的排序开关，决定**首次选号**与**失败切换**的候选顺序，持久化在 `data/pool.json`：
+
+| `order` | 含义 | 适用场景 |
+|---|---|---|
+| `list`（默认） | 按 `data/accounts.json` 列表顺序 | 兼容旧行为；新账号追加在列表尾部时长期轮不到 |
+| `credits` | 剩余积分多的优先 | 想让高余额账号承担主要负载 |
+| `expiring` | 30 天内最早到期的优先 | 有明确过期时间、优先消耗临期积分 |
+| `smart`（推荐） | 30 天内到期且剩余 ≥ 100 credit 的账号按到期时间升序优先；临期尾量与无到期数据靠后 | 兼顾「别浪费快过期积分」与「别把小额尾量卡在首位」 |
+
+排序复用 `CreditsService` 的余额缓存与 30 天到期索引，**不逐请求打上游计费接口**；切换 `order` 会清空 sticky 映射使新顺序立即生效。控制台与 `/api/pool` 均可热切换，无需重启；`X-Account` 请求头始终优先于自动策略，不做池化。详见 [API.md §8.3](API.md)。
 
 **排查顺序建议**：先看页面顶部横幅（版本 / 过期），再看控制台「运行日志」（每条请求与续期都有记录），最后才去翻上游协议。
 
